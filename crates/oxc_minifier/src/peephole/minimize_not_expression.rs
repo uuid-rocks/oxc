@@ -102,12 +102,7 @@ impl<'a> PeepholeOptimizations {
     /// `MaybeSimplifyNot`: <https://github.com/evanw/esbuild/blob/v0.24.2/internal/js_ast/js_ast_helpers.go#L73>
     pub fn minimize_unary(expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
         let Expression::UnaryExpression(e) = expr else { return };
-        if !e.operator.is_not() {
-            return;
-        }
-        Self::minimize_expression_in_boolean_context(&mut e.argument, ctx);
-
-        if Self::try_negate_expression(&mut e.argument, ctx, false) {
+        if e.operator.is_not() && Self::try_negate_expression(&mut e.argument, ctx, false) {
             ctx.replace_expression_with(expr, Self::unwrap_unary);
         }
     }
@@ -244,5 +239,18 @@ impl<'a> PeepholeOptimizations {
         Self::de_morgan_invert(&mut expr.left, ctx, true);
         expr.operator = inverse;
         ctx.notice_change();
+    }
+
+    pub fn has_negated_result(test: &Expression<'a>) -> bool {
+        match test {
+            // `(_, !a)`, `(_, a)`
+            Expression::SequenceExpression(seq) => {
+                Self::last_expression_in_sequence(seq).is_some_and(Self::has_negated_result)
+            }
+            // `!a`
+            Expression::UnaryExpression(unary_expr) if unary_expr.operator.is_not() => true,
+            // `a`
+            _ => false,
+        }
     }
 }

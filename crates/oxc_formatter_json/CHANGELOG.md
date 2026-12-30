@@ -4,6 +4,73 @@ All notable changes to this package will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0).
 
+## [0.85.0] - 2026-12-28
+
+### 🐛 Bug Fixes
+
+- 6eab4f5 formatter_json: Reject shorthand properties in JSON objects (#32265) (Cameron)
+
+## [0.84.0] - 2026-12-21
+
+No significant changes.
+
+## [0.83.0] - 2026-12-14
+
+### 📚 Documentation
+
+- 29ef71b formatter: Put oxc's rules before Prettier and slim down FORMATTER_POLICY (#31313) (Yuji Sugiura)
+- 0423d00 formatter: Trim restated code and stale facts from AGENTS.md files (#31161) (Yuji Sugiura)
+
+## [0.82.0] - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- 4c16782 formatter,formatter_json,formatter_graphql: Keep LS / PS as written in verbatim text (#30907) (Yuji Sugiura)
+
+### ⚡ Performance
+
+- b995f05 formatter: Optimize `normalize_newlines` (#30807) (overlookmotel)
+- cc7ae61 formatter: Normalize line endings directly into the arena (#30491) (overlookmotel)
+- 6dd70c8 formatter/json: Parse with `Source` (#30468) (overlookmotel)
+
+## [0.81.0] - 2026-11-30
+
+### 💥 BREAKING CHANGES
+
+- b7dd935 ast: [**BREAKING**] Split object methods into `ObjectMethodProperty` (#29951) (Cameron)
+
+### ⚡ Performance
+
+- 8e5bdc5 formatter_json: Remove unnecessary `mem::replace` (#30269) (overlookmotel)
+
+### 📚 Documentation
+
+- 29f6ea9 formatter: Reclassify comment divergences under the revised placement policy (#30450) (Yuji Sugiura)
+
+## [0.80.0] - 2026-11-23
+
+No significant changes.
+
+## [0.76.0] - 2026-11-02
+
+### ⚡ Performance
+
+- 8239dac parser: Replace dragonbox_ecma with zmij_ecma (#28282) (Boshen)
+
+## [0.74.0] - 2026-10-19
+
+### 🐛 Bug Fixes
+
+- 8b02e90 formatter_json: Reject invalid JSON instead of dropping them (#27785) (leaysgur)
+- 6fe4c1b formatter: Treat lone CR in JSX text and argument blank lines (#27780) (leaysgur)
+- c78e80e formatter_core: Report parse error positions relative to the BOM-headed source (#27776) (leaysgur)
+- 99077ef formatter_json: Reject unary expressions other than signed numbers (#27728) (leaysgur)
+- 22cd4cd formatter_json: Handle holey array and comments (#27727) (leaysgur)
+
+### ⚡ Performance
+
+- e5fdc9c formatter_core: Write into one element stack through a concrete `Formatter` (#27559) (leaysgur)
+
 ## [0.72.0] - 2026-10-05
 
 ### 🐛 Bug Fixes

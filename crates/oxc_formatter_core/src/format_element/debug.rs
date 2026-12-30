@@ -10,18 +10,16 @@
 //! ([`FormatContext::get_tailwind_class`], fed from the document's sorted classes);
 //! a context returning the default `None` prints an `<UNKNOWN_TAILWIND_CLASS_INDEX<..>>` marker.
 
-#![expect(clippy::mutable_key_type)]
-
 use cow_utils::CowUtils;
 
 use oxc_allocator::Allocator;
 
 use crate::{
-    Document, Format, FormatContext, FormatElement, FormatOptions, FormatState, Formatter,
-    PrintMode, Printer, PrinterOptions, SimpleFormatContext,
+    Document, Format, FormatContext, FormatElement, FormatState, Formatter, PrintMode, Printer,
+    PrinterOptions, SimpleFormatContext,
     builders::{hard_line_break, soft_line_break_or_space, space, text, token},
     format_element::{
-        LineMode, TextWidth,
+        LineMode,
         tag::{self, DedentMode, GroupMode, Tag},
     },
     write as w,
@@ -88,11 +86,11 @@ where
 {
     fn fmt(&self, f: &mut Formatter<'_, 'a, C>) {
         use Tag::{
-            EndAlign, EndConditionalContent, EndDedent, EndEntry, EndFill, EndGroup, EndIndent,
-            EndIndentIfGroupBreaks, EndLabelled, EndLineSuffix, EndMarkAsRoot, EndPrefix,
-            StartAlign, StartConditionalContent, StartDedent, StartEntry, StartFill, StartGroup,
-            StartIndent, StartIndentIfGroupBreaks, StartLabelled, StartLineSuffix, StartMarkAsRoot,
-            StartPrefix,
+            EndAlign, EndConditionalContent, EndDedent, EndEntry, EndFill, EndGroup, EndHostFrame,
+            EndHostPart, EndIndent, EndIndentIfGroupBreaks, EndLabelled, EndLineSuffix,
+            EndMarkAsRoot, EndPrefix, StartAlign, StartConditionalContent, StartDedent, StartEntry,
+            StartFill, StartGroup, StartHostFrame, StartHostPart, StartIndent,
+            StartIndentIfGroupBreaks, StartLabelled, StartLineSuffix, StartMarkAsRoot, StartPrefix,
         };
 
         w!(f, [ContentArrayStart]);
@@ -104,7 +102,10 @@ where
         let mut iter = self.0.iter().peekable();
 
         while let Some(element) = iter.next() {
-            if !first_element && !in_text && !element.is_end_tag() {
+            if !first_element
+                && !in_text
+                && !matches!(element, FormatElement::Tag(tag) if tag.is_end())
+            {
                 // Write a separator between every two elements
                 w!(f, [token(","), soft_line_break_or_space()]);
             }
@@ -125,29 +126,24 @@ where
                         FormatElement::Space => {
                             w!(f, [token(" ")]);
                         }
-                        element if element.is_text() => {
-                            // escape quotes
-                            let new_element = match element {
-                                // except for static text because source_position is unknown
-                                FormatElement::Token { .. } => element.clone(),
-                                FormatElement::Text { text, width: _ } => {
-                                    let text = text.cow_replace('"', "\\\"");
-                                    FormatElement::Text {
-                                        text: f.allocator().alloc_str(&text),
-                                        width: TextWidth::from_text(
-                                            &text,
-                                            f.options().indent_width(),
-                                        ),
-                                    }
-                                }
-                                _ => unreachable!(),
-                            };
-                            f.write_element(new_element);
+                        // Tokens are written as is, without escaping quotes
+                        FormatElement::Token { .. } => f.write_element(element.clone()),
+                        // escape quotes
+                        FormatElement::Text { text: content, .. } => {
+                            let escaped = content.cow_replace('"', "\\\"");
+                            w!(f, [text(f.allocator().alloc_str(&escaped))]);
                         }
                         _ => unreachable!(),
                     }
 
-                    let is_next_text = iter.peek().is_some_and(|e| e.is_text() || e.is_space());
+                    let is_next_text = matches!(
+                        iter.peek(),
+                        Some(
+                            FormatElement::Space
+                                | FormatElement::Token { .. }
+                                | FormatElement::Text { .. }
+                        )
+                    );
 
                     if !is_next_text {
                         w!(f, [token("\"")]);
@@ -171,6 +167,9 @@ where
                     LineMode::Empty => {
                         w!(f, [token("empty_line")]);
                     }
+                    LineMode::EmptyWithoutExpand => {
+                        w!(f, [token("empty_line_without_expand_parent")]);
+                    }
                     LineMode::ExactLineBreaks(count) => {
                         w!(
                             f,
@@ -188,7 +187,7 @@ where
                     w!(f, [token("expand_parent")]);
                 }
 
-                FormatElement::LineSuffixBoundary => {
+                FormatElement::LineSuffixBoundary { .. } => {
                     w!(f, [token("line_suffix_boundary")]);
                 }
 
@@ -338,7 +337,7 @@ where
                             );
                         }
 
-                        StartLineSuffix => {
+                        StartLineSuffix(_) => {
                             w!(f, [token("line_suffix(")]);
                         }
 
@@ -425,8 +424,21 @@ where
                             w!(f, [token("fill(")]);
                         }
 
-                        StartMarkAsRoot => {
-                            w!(f, [token("mark_as_root(")]);
+                        StartMarkAsRoot(embedded) => {
+                            w!(
+                                f,
+                                [token(if *embedded { "embedded_root(" } else { "mark_as_root(" })]
+                            );
+                        }
+
+                        StartHostFrame(depth) => {
+                            let depth = f.allocator().alloc_str(&depth.to_string());
+                            w!(f, [token("host_frame("), text(depth), token(","), space()]);
+                        }
+
+                        StartHostPart(depth) => {
+                            let depth = f.allocator().alloc_str(&depth.to_string());
+                            w!(f, [token("host_part("), text(depth), token(","), space()]);
                         }
 
                         StartEntry => {
@@ -444,6 +456,8 @@ where
                         | EndGroup
                         | EndLineSuffix
                         | EndMarkAsRoot
+                        | EndHostFrame
+                        | EndHostPart
                         | EndDedent(_) => {
                             w!(f, [ContentArrayEnd, token(")")]);
                         }

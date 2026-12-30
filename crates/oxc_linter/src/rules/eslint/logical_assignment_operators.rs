@@ -141,6 +141,7 @@ declare_oxc_lint!(
     /// ```
     ///
     /// Examples of **correct** code for this rule with the default `always` option:
+    /// <!-- oxfmt-ignore-start -->
     /// ```js
     /// a = b
     /// a += b
@@ -150,6 +151,7 @@ declare_oxc_lint!(
     /// if (a) a = b
     /// a = (a || b) || c
     /// ```
+    /// <!-- oxfmt-ignore-end -->
     ///
     /// Examples of **incorrect** code for this rule with the `never` option:
     /// ```js
@@ -509,7 +511,7 @@ fn is_null_literal(expression: &Expression) -> bool {
 /// `const undefined = 0; if (a == undefined) a = b`
 fn is_undefined(expression: &Expression, ctx: &LintContext) -> bool {
     match expression.get_inner_expression() {
-        Expression::Identifier(identifier) if identifier.name == "undefined" => {
+        Expression::Identifier(identifier) if identifier.is_undefined() => {
             ctx.is_reference_to_global_variable(identifier)
         }
         Expression::UnaryExpression(unary) if unary.operator.is_void() => {

@@ -1,4 +1,10 @@
-use std::{borrow::Cow, ops::Deref};
+use std::ops::Deref;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use smallvec::SmallVec;
 
 use oxc_allocator::{Address, ArenaVec, UnstableAddress};
 use oxc_ast::{AstKind, StaticPropertyName, ast::*};
@@ -11,11 +17,6 @@ use oxc_macros::declare_oxc_lint;
 use oxc_semantic::ScopeFlags;
 use oxc_span::GetSpan;
 use oxc_str::CompactStr;
-use rustc_hash::{FxHashMap, FxHashSet};
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::Value;
-use smallvec::SmallVec;
 
 use crate::{
     AstNode,
@@ -253,8 +254,17 @@ impl ExplicitModuleBoundaryTypes {
             // const foo = arg => arg;
             // export default { foo };
             Expression::ObjectExpression(obj) if inside_export => {
-                for el in obj.properties.iter().filter_map(ObjectPropertyKind::as_property) {
-                    self.run_on_exported_expression_inner(ctx, &el.value, false);
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(prop) => {
+                            self.run_on_exported_expression_inner(ctx, &prop.value, false);
+                        }
+                        ObjectPropertyKind::MethodProperty(prop) => {
+                            let mut checker = ExplicitTypesChecker::new(self, ctx);
+                            checker.visit_function(&prop.value, ScopeFlags::Function);
+                        }
+                        ObjectPropertyKind::SpreadProperty(_) => {}
+                    }
                 }
             }
             _ => {}
@@ -315,7 +325,8 @@ impl Fn<'_> {
 #[derive(Clone, Copy)]
 struct TargetSymbol<'a> {
     span: Span,
-    name: &'a str,
+    /// `None` for a property name with a lone surrogate, which matches no allowed name.
+    name: Option<&'a str>,
     kind: TargetSymbolKind,
 }
 
@@ -333,10 +344,10 @@ struct ExplicitTypesChecker<'a, 'c> {
     // struct is large, but reserving space for it is just a offset op from the
     // stack pointer.
     /// function stack
-    fns: SmallVec<[Fn<'a>; 8]>,
+    fns: SmallVec<Fn<'a>, 8>,
     /// Return statements we've seen inside visited functions. Keys are the
     /// [`Address`]es of those functions.
-    fn_returns: FxHashMap<Address, SmallVec<[&'a ReturnStatement<'a>; 2]>>,
+    fn_returns: FxHashMap<Address, SmallVec<&'a ReturnStatement<'a>, 2>>,
     scope_flags: ScopeFlags,
     /// Spans of methods that have overload signatures in the current class.
     /// Pre-computed in `visit_class` to avoid storing a reference to `ClassBody`.
@@ -349,7 +360,7 @@ impl<'a, 'c> ExplicitTypesChecker<'a, 'c> {
             rule,
             ctx,
             target_symbol: None,
-            fns: smallvec::smallvec![],
+            fns: SmallVec::new(),
             fn_returns: FxHashMap::default(),
             scope_flags: ScopeFlags::empty(),
             overloaded_methods: FxHashSet::default(),
@@ -360,7 +371,7 @@ impl<'a, 'c> ExplicitTypesChecker<'a, 'c> {
         if let Some(id) = binding {
             self.target_symbol = Some(TargetSymbol {
                 span: id.span,
-                name: id.name.as_str(),
+                name: Some(id.name.as_str()),
                 kind: TargetSymbolKind::Binding,
             });
             true
@@ -373,11 +384,12 @@ impl<'a, 'c> ExplicitTypesChecker<'a, 'c> {
         let Some(id) = prop else {
             return false;
         };
-        if let Some(Cow::Borrowed(name)) =
-            id.static_name().and_then(StaticPropertyName::into_cow_str)
-        {
-            self.target_symbol =
-                Some(TargetSymbol { span: id.span(), name, kind: TargetSymbolKind::Property });
+        if let Some(StaticPropertyName::Borrowed(name)) = id.static_name() {
+            self.target_symbol = Some(TargetSymbol {
+                span: id.span(),
+                name: name.as_str(),
+                kind: TargetSymbolKind::Property,
+            });
             true
         } else {
             false
@@ -395,7 +407,7 @@ impl<'a, 'c> ExplicitTypesChecker<'a, 'c> {
         debug_assert!(func.return_type.is_none());
 
         let target = self.target_symbol.as_ref();
-        let target_name = target.map(|t| t.name);
+        let target_name = target.and_then(|t| t.name);
         #[expect(clippy::cast_possible_truncation)]
         let span = target.map_or(Span::sized(func.span.start, "function".len() as u32), |t| t.span);
         let is_allowed = || {
@@ -503,7 +515,7 @@ impl<'a, 'c> ExplicitTypesChecker<'a, 'c> {
     fn check_arrow_without_return(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         debug_assert!(arrow.return_type.is_none());
         let target = self.target_symbol.as_ref();
-        let target_name = target.map(|t| t.name);
+        let target_name = target.and_then(|t| t.name);
         let span = match target {
             Some(TargetSymbol { span, kind: TargetSymbolKind::Property, .. }) => *span,
             // Match typescript-eslint's function-head location for the exported arrow itself.
@@ -683,6 +695,10 @@ impl<'a> VisitJs<'a> for ExplicitTypesChecker<'a, '_> {
         // ignore
     }
 
+    fn visit_tagged_template_expression(&mut self, _it: &TaggedTemplateExpression<'a>) {}
+
+    fn visit_template_literal(&mut self, _it: &TemplateLiteral<'a>) {}
+
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
         // Constructor arguments are implementation details of the exported value,
         // not part of the module boundary. Still inspect the callee so class
@@ -732,13 +748,20 @@ impl<'a> VisitJs<'a> for ExplicitTypesChecker<'a, '_> {
     }
 
     fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        let is_set = it.kind == PropertyKind::Set;
         let prev_flags = self.scope_flags;
-        if is_set {
+        let had_name = self.with_target_property(Some(&it.key));
+        walk_js::walk_object_property(self, it);
+        self.scope_flags = prev_flags;
+        self.reset_target(had_name);
+    }
+
+    fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
+        let prev_flags = self.scope_flags;
+        if it.kind == ObjectMethodKind::Set {
             self.scope_flags.set(ScopeFlags::SetAccessor, true);
         }
         let had_name = self.with_target_property(Some(&it.key));
-        walk_js::walk_object_property(self, it);
+        walk_js::walk_object_method_property(self, it);
         self.scope_flags = prev_flags;
         self.reset_target(had_name);
     }
@@ -872,10 +895,12 @@ fn is_skippable_typed_expression(expr: &Expression<'_>) -> bool {
 
 #[cfg(test)]
 mod test {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
     use super::{ExplicitModuleBoundaryTypes, ExplicitModuleBoundaryTypesConfig};
     use crate::{RuleMeta as _, rule::Rule as _, tester::Tester};
-    use serde_json::{Value, json};
-    use std::path::PathBuf;
 
     #[test]
     fn config() {
@@ -1727,6 +1752,17 @@ mod test {
             ",
                 None,
             ),
+            (
+                "
+            import styled from 'styled-components';
+            export const Button = styled.button<{ $size: 'sm' | 'md' }>`
+              padding: ${({ $size }) => ($size === 'sm' ? '4px' : '8px')};
+            `;
+            ",
+                None,
+            ),
+            ("export const text = ((strings: TemplateStringsArray) => strings.join(''))`hello`;", None),
+            ("export const text = `value: ${x => x}`;", None),
         ];
 
         let fail = vec![
@@ -1805,6 +1841,15 @@ mod test {
               foo: () => {},
             };
             ",
+                Some(json!([{ "allowTypedFunctionExpressions": false }])),
+            ),
+            (
+                r#"
+            interface Foo {}
+            export const x: Foo = {
+              "foo\uDC00": () => {},
+            };
+            "#,
                 Some(json!([{ "allowTypedFunctionExpressions": false }])),
             ),
             (

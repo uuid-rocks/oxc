@@ -1,23 +1,31 @@
+use std::ptr;
+
+use unicode_width::UnicodeWidthStr;
+
 use oxc_ast::ast::*;
 use oxc_formatter_core::{Format, ScratchBuffer};
 use oxc_span::GetSpan;
 
 use crate::{
-    ast_nodes::{AstNode, AstNodes},
+    ast_nodes::{AstNode, AstNodeKind, AstNodes},
     formatter::{
         JsFormatter,
-        prelude::{FormatElements, format_once, line_suffix_boundary, *},
+        prelude::{FormatElements, format_once, *},
         trivia::{FormatTrailingComments, is_alignable_block_comment},
     },
     print::{
-        BinaryLikeExpression, alias_union_breaks_after_operator, embed_hug,
-        is_line_ending_trailing_jsdoc_comment, type_alias_left_end, union_prints_itself,
+        BinaryLikeExpression, alias_union_breaks_after_operator, alias_union_owns_break, embed_hug,
+        is_line_ending_trailing_jsdoc_comment, type_alias_left_end, write_static,
     },
     utils::{
+        expression::{LeftSide, expression_comments_start, outer_comments_end},
         format_node_without_trailing_comments::FormatNodeWithoutTrailingComments,
         member_chain::is_member_call_chain,
-        object::{format_property_key, write_member_name},
+        object::{format_property_key, property_key_end, write_member_name},
+        statement_body::{FormatBeforeOpener, write_fluid_right},
+        tailwindcss::{collapsed_class_list_width, tailwind_context_for_callee},
         typecast::is_cast_target,
+        typescript::left_edge_type_start,
     },
     write,
 };
@@ -26,14 +34,14 @@ use super::string::{FormatLiteralStringToken, StringLiteralParentKind};
 
 #[derive(Clone, Copy)]
 pub enum AssignmentLike<'a, 'b> {
-    VariableDeclarator(&'b AstNode<'a, VariableDeclarator<'a>>),
-    AssignmentExpression(&'b AstNode<'a, AssignmentExpression<'a>>),
-    ObjectProperty(&'b AstNode<'a, ObjectProperty<'a>>),
-    BindingProperty(&'b AstNode<'a, BindingProperty<'a>>),
-    AssignmentTargetPropertyProperty(&'b AstNode<'a, AssignmentTargetPropertyProperty<'a>>),
-    PropertyDefinition(&'b AstNode<'a, PropertyDefinition<'a>>),
-    AccessorProperty(&'b AstNode<'a, AccessorProperty<'a>>),
-    TSTypeAliasDeclaration(&'b AstNode<'a, TSTypeAliasDeclaration<'a>>),
+    VariableDeclarator(&'b AstNode<'b, 'a, VariableDeclarator<'a>>),
+    AssignmentExpression(&'b AstNode<'b, 'a, AssignmentExpression<'a>>),
+    ObjectProperty(&'b AstNode<'b, 'a, ObjectProperty<'a>>),
+    BindingProperty(&'b AstNode<'b, 'a, BindingProperty<'a>>),
+    AssignmentTargetPropertyProperty(&'b AstNode<'b, 'a, AssignmentTargetPropertyProperty<'a>>),
+    PropertyDefinition(&'b AstNode<'b, 'a, PropertyDefinition<'a>>),
+    AccessorProperty(&'b AstNode<'b, 'a, AccessorProperty<'a>>),
+    TSTypeAliasDeclaration(&'b AstNode<'b, 'a, TSTypeAliasDeclaration<'a>>),
 }
 
 /// Determines how a assignment like be formatted
@@ -139,6 +147,42 @@ pub enum AssignmentLikeLayout {
     SuppressedInitializer,
 }
 
+/// The non-empty comment run ending an operator's line (`= // c`), a suppression among them kept for the right-hand side.
+pub fn write_operator_line_run<'a>(
+    run: &'a [Comment],
+    right_start: Option<u32>,
+    f: &mut JsFormatter<'_, 'a>,
+) {
+    // Indented as the right-hand side: one behind a line comment of the left side starts a line
+    write!(f, indent(&FormatTrailingComments::Comments(run)));
+    if let Some(start) = right_start {
+        f.context_mut().comments_mut().carry_suppression(run, start);
+    }
+}
+
+/// The left side without its trailing comments ([`format_left_trailing_comments`]).
+/// In a group of its own before a comment: an object pattern leaves its breaks to the group around it
+/// (`ObjectPatternLayout::Inline`), which the comment expands (`const { a } // c` + break + `= b`).
+struct FormatLeftTarget<'b, T>(&'b T);
+
+impl<'a, T> Format<'a, JsFormatContext<'a>> for FormatLeftTarget<'_, T>
+where
+    T: Format<'a, JsFormatContext<'a>> + GetSpan,
+{
+    fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
+        let target = FormatNodeWithoutTrailingComments(self.0);
+        let end = self.0.span().end;
+        let is_before_comment = f.comments().comments_after(end).first().is_some_and(|comment| {
+            f.source_text().all_bytes_match(end, comment.span.start, |b| b.is_ascii_whitespace())
+        });
+        if is_before_comment {
+            write!(f, group(&target));
+        } else {
+            write!(f, target);
+        }
+    }
+}
+
 /// The left side's trailing comments up to the operator (see DIVERGENCES.md#eol-comment-after-assign-colon).
 fn format_left_trailing_comments(start: u32, f: &mut JsFormatter<'_, '_>) {
     let end_of_line_comments = f.context().comments().end_of_line_comments_after(start);
@@ -159,18 +203,12 @@ fn format_left_trailing_comments(start: u32, f: &mut JsFormatter<'_, '_>) {
 /// The minimum number of overlapping characters between left and right hand side
 const MIN_OVERLAP_FOR_BREAK: u8 = 3;
 
-impl<'a> AssignmentLike<'a, '_> {
+impl<'a, 'b> AssignmentLike<'a, 'b> {
     fn write_left(&self, f: &mut JsFormatter<'_, 'a>) -> bool {
         match self {
             AssignmentLike::VariableDeclarator(declarator) => {
                 if declarator.init.is_some() {
-                    write!(
-                        f,
-                        [
-                            FormatNodeWithoutTrailingComments(&declarator.id()),
-                            declarator.type_annotation()
-                        ]
-                    );
+                    write!(f, [FormatLeftTarget(&declarator.id()), declarator.type_annotation()]);
                     format_left_trailing_comments(declarator.id.span().end, f);
                 } else {
                     write!(
@@ -185,7 +223,7 @@ impl<'a> AssignmentLike<'a, '_> {
                 false
             }
             AssignmentLike::AssignmentExpression(assignment) => {
-                write!(f, [FormatNodeWithoutTrailingComments(&assignment.left()),]);
+                write!(f, FormatLeftTarget(&assignment.left()));
                 format_left_trailing_comments(assignment.left.span().end, f);
                 false
             }
@@ -194,9 +232,9 @@ impl<'a> AssignmentLike<'a, '_> {
                     (f.options().indent_width.value() + MIN_OVERLAP_FOR_BREAK) as usize;
 
                 // Handle computed properties
-                if property.computed {
-                    write!(f, ["[", property.key(), "]"]);
-                    f.source_text().span_width(property.key.span()) + 2 < text_width_for_break
+                if property.key.is_computed() {
+                    format_property_key(&property.key(), f);
+                    f.source_text().text_for(&property.key).width() + 2 < text_width_for_break
                 } else if property.shorthand {
                     let PropertyKey::StaticIdentifier(ident) = &property.key else {
                         unreachable!("Expected static identifier for shorthand property");
@@ -204,7 +242,7 @@ impl<'a> AssignmentLike<'a, '_> {
                     write!(f, text(ident.name.as_str()));
                     false
                 } else {
-                    let width = write_member_name(property.key(), f);
+                    let width = write_member_name(&property.key(), f);
 
                     width < text_width_for_break
                 }
@@ -224,11 +262,11 @@ impl<'a> AssignmentLike<'a, '_> {
                     (f.options().indent_width.value() + MIN_OVERLAP_FOR_BREAK) as usize;
 
                 // Handle computed properties
-                if property.computed {
-                    write!(f, ["[", property.key(), "]"]);
-                    f.source_text().span_width(property.key.span()) + 2 < text_width_for_break
+                if property.key.is_computed() {
+                    format_property_key(&property.key(), f);
+                    f.source_text().text_for(&property.key).width() + 2 < text_width_for_break
                 } else {
-                    let width = write_member_name(property.key(), f);
+                    let width = write_member_name(&property.key(), f);
 
                     width < text_width_for_break
                 }
@@ -237,11 +275,11 @@ impl<'a> AssignmentLike<'a, '_> {
                 let text_width_for_break =
                     (f.options().indent_width.value() + MIN_OVERLAP_FOR_BREAK) as usize;
 
-                if property.computed {
-                    write!(f, ["[", property.name(), "]"]);
-                    f.source_text().span_width(property.name.span()) + 2 < text_width_for_break
+                if property.name.is_computed() {
+                    format_property_key(&property.name(), f);
+                    f.source_text().text_for(&property.name).width() + 2 < text_width_for_break
                 } else {
-                    let width = write_member_name(property.name(), f);
+                    let width = write_member_name(&property.name(), f);
 
                     width < text_width_for_break
                 }
@@ -256,7 +294,7 @@ impl<'a> AssignmentLike<'a, '_> {
                     write!(f, [accessibility.as_str(), space()]);
                 }
                 if property.r#static {
-                    write!(f, ["static", space()]);
+                    write_static(property.key.span().start, f);
                 }
                 if property.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition {
                     write!(f, ["abstract", space()]);
@@ -267,7 +305,7 @@ impl<'a> AssignmentLike<'a, '_> {
                 if property.readonly {
                     write!(f, ["readonly", space()]);
                 }
-                format_property_key(property.key(), property.computed, f);
+                format_property_key(&property.key(), f);
                 if property.optional {
                     write!(f, "?");
                 }
@@ -287,7 +325,7 @@ impl<'a> AssignmentLike<'a, '_> {
                     write!(f, [accessibility.as_str(), space()]);
                 }
                 if property.r#static {
-                    write!(f, ["static", space()]);
+                    write_static(property.key.span().start, f);
                 }
                 if property.r#type.is_abstract() {
                     write!(f, ["abstract", space()]);
@@ -296,7 +334,7 @@ impl<'a> AssignmentLike<'a, '_> {
                     write!(f, ["override", space()]);
                 }
                 write!(f, ["accessor", space()]);
-                format_property_key(property.key(), property.computed, f);
+                format_property_key(&property.key(), f);
                 if property.definite {
                     write!(f, "!");
                 }
@@ -312,10 +350,13 @@ impl<'a> AssignmentLike<'a, '_> {
                 if let Some(type_parameters) = &declaration.type_parameters() {
                     write!(
                         f,
-                        [declaration.id(), FormatNodeWithoutTrailingComments(type_parameters)]
+                        [
+                            FormatBeforeOpener(&declaration.id(), b'<'),
+                            FormatNodeWithoutTrailingComments(type_parameters)
+                        ]
                     );
                 } else {
-                    write!(f, [FormatNodeWithoutTrailingComments(declaration.id())]);
+                    write!(f, [FormatNodeWithoutTrailingComments(&declaration.id())]);
                 }
                 let start = type_alias_left_end(declaration);
 
@@ -365,15 +406,15 @@ impl<'a> AssignmentLike<'a, '_> {
     fn write_right(&self, f: &mut JsFormatter<'_, 'a>, layout: AssignmentLikeLayout) {
         match self {
             Self::VariableDeclarator(declarator) => {
-                write!(f, [with_assignment_layout(declarator.init().unwrap(), Some(layout))]);
+                write!(f, [with_assignment_layout(&declarator.init().unwrap(), Some(layout))]);
             }
             Self::AssignmentExpression(assignment) => {
                 let right = assignment.right();
-                write!(f, [with_assignment_layout(right, Some(layout))]);
+                write!(f, [with_assignment_layout(&right, Some(layout))]);
             }
             Self::ObjectProperty(property) => {
                 let value = property.value();
-                write!(f, [with_assignment_layout(value, Some(layout))]);
+                write!(f, [with_assignment_layout(&value, Some(layout))]);
             }
             Self::BindingProperty(property) => {
                 write!(f, property.value());
@@ -382,10 +423,10 @@ impl<'a> AssignmentLike<'a, '_> {
                 write!(f, property.binding());
             }
             Self::PropertyDefinition(property) => {
-                write!(f, [with_assignment_layout(property.value().unwrap(), Some(layout))]);
+                write!(f, [with_assignment_layout(&property.value().unwrap(), Some(layout))]);
             }
             Self::AccessorProperty(property) => {
-                write!(f, [with_assignment_layout(property.value().unwrap(), Some(layout))]);
+                write!(f, [with_assignment_layout(&property.value().unwrap(), Some(layout))]);
             }
             Self::TSTypeAliasDeclaration(declaration) => {
                 write!(f, [declaration.type_annotation()]);
@@ -416,31 +457,36 @@ impl<'a> AssignmentLike<'a, '_> {
                 .callee
                 .get_identifier_reference()
                 .is_some_and(|ident| ident.name == "require")
-            && !f.comments().has_leading_own_line_comment(call_expression.span.start)
+            && !self.right_has_leading_own_line_comment(f)
         {
             return AssignmentLikeLayout::NeverBreakAfterOperator;
         }
 
-        if self.should_break_left_hand_side(right_shape, left_may_break) {
+        // Before the alias union's predicates: they read the comments still to print,
+        // and only this layout prints any between here and the union (the operator's line run, after a line comment)
+        if has_line_comment_on_operator_line {
+            return AssignmentLikeLayout::BreakAfterOperator;
+        }
+
+        // A comment on its own line breaks after the operator first (`should_break_after_operator`)
+        if self.should_break_left_hand_side(right_shape, left_may_break)
+            && !self.right_has_leading_own_line_comment(f)
+        {
             return AssignmentLikeLayout::BreakLeftHandSide;
         }
 
-        // An alias-level union that runs its own printer owns the break and indentation under the `=`;
-        // a suppressed one prints verbatim and is laid out like any other type.
-        let alias_union_prints_itself = matches!(
+        let alias_union_owns_break = matches!(
             self,
             AssignmentLike::TSTypeAliasDeclaration(decl)
-                if union_prints_itself(&decl.type_annotation, f.comments())
+                if alias_union_owns_break(&decl.type_annotation(), f)
         );
 
-        if has_line_comment_on_operator_line
-            || self.should_break_after_operator(
-                self.get_right_expression(),
-                is_left_short,
-                alias_union_prints_itself,
-                f,
-            )
-        {
+        if self.should_break_after_operator(
+            self.get_right_expression(),
+            is_left_short,
+            alias_union_owns_break,
+            f,
+        ) {
             return AssignmentLikeLayout::BreakAfterOperator;
         }
 
@@ -451,7 +497,7 @@ impl<'a> AssignmentLike<'a, '_> {
         // The union's leading soft line break per member and one indent level;
         // the fluid group would stack a second indent on top when a long left-hand side makes it break before the union does.
         // (The end-of-line-comment case takes `BreakAfterOperator` above.)
-        if alias_union_prints_itself {
+        if alias_union_owns_break {
             return AssignmentLikeLayout::NeverBreakAfterOperator;
         }
 
@@ -479,7 +525,7 @@ impl<'a> AssignmentLike<'a, '_> {
     fn right_expression_shape(&self, f: &JsFormatter<'_, 'a>) -> Option<&Expression<'a>> {
         self.get_right_expression()
             .filter(|expr| !is_cast_target(expr.span(), f))
-            .map(AsRef::as_ref)
+            .map(|expr| expr.inner())
     }
 
     /// A leading multi-line `*`-aligned block comment on the right-hand side
@@ -487,14 +533,29 @@ impl<'a> AssignmentLike<'a, '_> {
     /// Reads the unprinted view, so it runs after `write_left`.
     /// An alias-level union sees the same comment and hands its indent over (`alias_union_breaks_after_operator`).
     fn right_has_leading_alignable_block_comment(&self, f: &JsFormatter<'_, 'a>) -> bool {
-        self.right_start().is_some_and(|right_start| {
+        self.right_comments_start(f).is_some_and(|right_start| {
             f.comments()
                 .comments_before_iter(right_start)
                 .any(|comment| is_alignable_block_comment(comment, f.source_text()))
         })
     }
 
+    fn right_has_leading_own_line_comment(&self, f: &JsFormatter<'_, 'a>) -> bool {
+        self.right_comments_start(f)
+            .is_some_and(|start| f.comments().has_leading_own_line_comment(start))
+    }
+
+    /// [Self::right_start], past the comments in the dropped parens at the value's left edge, which lead it too.
+    fn right_comments_start(&self, f: &JsFormatter<'_, 'a>) -> Option<u32> {
+        match self.get_right_expression() {
+            Some(right) => Some(right_comments_start(&right, f)),
+            None => self.right_start(),
+        }
+    }
+
     /// Start of the RHS: the value, the type annotation of a type alias.
+    /// A suppression printed on the operator's line is marked for it (`Comments::carry_suppression`),
+    /// so it is the `span().start` the generated `fmt` of that node asks `is_suppressed` with.
     fn right_start(&self) -> Option<u32> {
         let span = match self {
             AssignmentLike::VariableDeclarator(declarator) => declarator.init.as_ref()?.span(),
@@ -509,7 +570,7 @@ impl<'a> AssignmentLike<'a, '_> {
         Some(span.start)
     }
 
-    fn get_right_expression(&self) -> Option<&AstNode<'a, Expression<'a>>> {
+    fn get_right_expression(&self) -> Option<AstNode<'b, 'a, Expression<'a>>> {
         match self {
             AssignmentLike::VariableDeclarator(variable_decorator) => variable_decorator.init(),
             AssignmentLike::AssignmentExpression(assignment) => Some(assignment.right()),
@@ -529,7 +590,11 @@ impl<'a> AssignmentLike<'a, '_> {
     fn commented_operator_position(&self, f: &JsFormatter<'_, 'a>) -> Option<u32> {
         let right_start = self.right_start()?;
         let comments = f.context().comments();
-        if !comments.has_any_comment_in_range(self.left_end(), right_start) {
+        if !comments.has_any_comment_in_range(self.left_span_end().0, right_start) {
+            return None;
+        }
+        let left_end = self.left_end(f);
+        if !comments.has_any_comment_in_range(left_end, right_start) {
             return None;
         }
         let operator = match self {
@@ -538,42 +603,60 @@ impl<'a> AssignmentLike<'a, '_> {
             | Self::AssignmentTargetPropertyProperty(_) => b':',
             _ => b'=',
         };
-        Some(comments.position_after_character(self.left_end(), operator))
+        Some(comments.position_after_character(left_end, operator))
     }
 
     /// The comments glued after the operator up to a line comment ending its line (`= /* c */ // d`),
-    /// printed right after the operator (see `Comments::mark_suppressed_after_operator` for their suppression target).
+    /// printed right after the operator (see `Comments::carry_suppression` for their suppression target).
     /// Comments the left side deferred are still pending: nothing glues, all lead the right-hand side in order.
-    fn operator_line_run(operator_end: u32, f: &JsFormatter<'_, 'a>) -> &'a [Comment] {
+    /// Nor when one of them goes inside parens around the right-hand side: the whole run is left to it.
+    fn operator_line_run(&self, operator_end: u32, f: &JsFormatter<'_, 'a>) -> &'a [Comment] {
         if f.context().comments().has_comment_before(operator_end) {
             return &[];
         }
         let run = f.context().comments().end_of_line_comments_after(operator_end);
-        if run.last().is_some_and(Comment::is_line) { run } else { &[] }
+        let Some(last) = run.last().filter(|last| last.is_line()) else { return &[] };
+        let is_left_to_right = self
+            .get_right_expression()
+            .is_some_and(|right| outer_comments_end(&right, f) <= last.span.start);
+        if is_left_to_right { &[] } else { run }
     }
 
     /// End of the left-hand side (type annotation included), before the operator and any comments around it.
     /// Distinct from the comment-scan start in `write_left`, which begins at the id.
-    fn left_end(&self) -> u32 {
+    /// Ending at a computed key it stops before the `]`: see [`Self::left_end`].
+    fn left_span_end(&self) -> (u32, Option<&PropertyKey<'a>>) {
         match self {
-            Self::VariableDeclarator(declarator) => declarator
-                .type_annotation
-                .as_ref()
-                .map_or(declarator.id.span().end, |annotation| annotation.span.end),
-            Self::AssignmentExpression(assignment) => assignment.left.span().end,
-            Self::ObjectProperty(property) => property.key.span().end,
-            Self::BindingProperty(property) => property.key.span().end,
-            Self::AssignmentTargetPropertyProperty(property) => property.name.span().end,
-            Self::PropertyDefinition(property) => property
-                .type_annotation
-                .as_ref()
-                .map_or(property.key.span().end, |annotation| annotation.span.end),
-            Self::AccessorProperty(property) => property
-                .type_annotation
-                .as_ref()
-                .map_or(property.key.span().end, |annotation| annotation.span.end),
-            Self::TSTypeAliasDeclaration(declaration) => type_alias_left_end(declaration),
+            Self::VariableDeclarator(declarator) => (
+                declarator
+                    .type_annotation
+                    .as_ref()
+                    .map_or(declarator.id.span().end, |annotation| annotation.span.end),
+                None,
+            ),
+            Self::AssignmentExpression(assignment) => (assignment.left.span().end, None),
+            Self::ObjectProperty(property) => (property.key.span().end, Some(&property.key)),
+            Self::BindingProperty(property) => (property.key.span().end, Some(&property.key)),
+            Self::AssignmentTargetPropertyProperty(property) => {
+                (property.name.span().end, Some(&property.name))
+            }
+            Self::PropertyDefinition(property) => property.type_annotation.as_ref().map_or_else(
+                || (property.key.span().end, Some(&property.key)),
+                |annotation| (annotation.span.end, None),
+            ),
+            Self::AccessorProperty(property) => property.type_annotation.as_ref().map_or_else(
+                || (property.key.span().end, Some(&property.key)),
+                |annotation| (annotation.span.end, None),
+            ),
+            Self::TSTypeAliasDeclaration(declaration) => (type_alias_left_end(declaration), None),
         }
+    }
+
+    /// [`Self::left_span_end`], past the `]` of a computed key: a comment inside it is not around the operator.
+    /// Asked only when a comment is behind the span's end.
+    fn left_end(&self, f: &JsFormatter<'_, 'a>) -> u32 {
+        let (end, key) = self.left_span_end();
+        key.map_or(end, |key| property_key_end(key, f))
     }
 
     /// Checks that a [AssignmentLike] consists only of the left part usually,
@@ -683,14 +766,14 @@ impl<'a> AssignmentLike<'a, '_> {
     /// for nodes that belong to TypeScript too.
     fn should_break_after_operator(
         &self,
-        right_expression: Option<&AstNode<'a, Expression<'a>>>,
+        right_expression: Option<AstNode<'_, 'a, Expression<'a>>>,
         is_left_short: bool,
-        alias_union_prints_itself: bool,
+        alias_union_owns_break: bool,
         f: &mut JsFormatter<'_, 'a>,
     ) -> bool {
         let comments = f.context().comments();
         if let Some(right_expression) = right_expression {
-            should_break_after_operator(right_expression, is_left_short, f)
+            should_break_after_operator(&right_expression, is_left_short, f)
         } else if let AssignmentLike::TSTypeAliasDeclaration(decl) = self {
             let annotation_start = decl.type_annotation.span().start;
             // For TSTypeAliasDeclaration, check if the type annotation is a union type with comments
@@ -699,6 +782,9 @@ impl<'a> AssignmentLike<'a, '_> {
                     let is_generic = |ts_type: &TSType<'a>| -> bool {
                         match ts_type {
                             TSType::TSFunctionType(function) => function.type_parameters.is_some(),
+                            TSType::TSConstructorType(constructor) => {
+                                constructor.type_parameters.is_some()
+                            }
                             TSType::TSTypeReference(reference) => {
                                 reference.type_arguments.is_some()
                             }
@@ -707,11 +793,13 @@ impl<'a> AssignmentLike<'a, '_> {
                     };
                     is_generic(&conditional_type.check_type)
                         || is_generic(&conditional_type.extends_type)
-                        || comments.has_leading_own_line_comment(annotation_start)
+                        || comments.has_leading_own_line_comment(left_edge_type_start(
+                            &decl.type_annotation,
+                        ))
                 }
                 // `TSUnionType` has its own indentation logic,
                 // EXCEPT when the union suppresses it and relies on the operator-side break + indent instead.
-                TSType::TSUnionType(_) if alias_union_prints_itself => {
+                TSType::TSUnionType(_) if alias_union_owns_break => {
                     alias_union_breaks_after_operator(
                         decl,
                         comments
@@ -733,12 +821,13 @@ impl<'a> AssignmentLike<'a, '_> {
                 }
                 _ => {
                     // Only comments on their own line force the break
-                    comments.has_leading_own_line_comment(annotation_start)
+                    comments
+                        .has_leading_own_line_comment(left_edge_type_start(&decl.type_annotation))
                 }
             }
         } else {
             // A pattern on the right side: only comments on their own line force the break
-            self.right_start().is_some_and(|start| comments.has_leading_own_line_comment(start))
+            self.right_has_leading_own_line_comment(f)
         }
     }
 
@@ -800,11 +889,25 @@ impl<'a> AssignmentLike<'a, '_> {
     }
 }
 
+/// [expression_comments_start] of a right side, but the comments inside the parens a sequence keeps are not before it:
+/// `x = (` + break + `// c` + break + `a, b` + break + `)`.
+/// Only a sequence is asked, as asking for every right side is measurably slower.
+fn right_comments_start<'a>(
+    right: &AstNode<'_, 'a, Expression<'a>>,
+    f: &JsFormatter<'_, 'a>,
+) -> u32 {
+    if matches!(right.as_ref(), Expression::SequenceExpression(_)) {
+        outer_comments_end(right, f)
+    } else {
+        expression_comments_start(right, f)
+    }
+}
+
 /// Checks if the function is entitled to be printed with layout [AssignmentLikeLayout::BreakAfterOperator]
 ///
 /// Based on <https://github.com/prettier/prettier/blob/0273e33fc691e28e4ab3f3c8ee86918b65cf823d/src/language-js/print/assignment.js#L196-L264>
 fn should_break_after_operator<'a>(
-    right: &AstNode<'a, Expression<'a>>,
+    right: &AstNode<'_, 'a, Expression<'a>>,
     is_left_short: bool,
     f: &mut JsFormatter<'_, 'a>,
 ) -> bool {
@@ -813,9 +916,7 @@ fn should_break_after_operator<'a>(
     }
 
     let comments = f.context().comments();
-    for comment in comments.comments_before_iter(right.span().start) {
-        // Like Prettier's `hasLeadingOwnLineComment` (the same rule as the type-alias arms):
-        // only a comment on its own line (followed by a newline) forces the break.
+    for comment in comments.comments_before_iter(right_comments_start(right, f)) {
         if comment.followed_by_newline() {
             return true;
         }
@@ -841,25 +942,25 @@ fn should_break_after_operator<'a>(
             matches!(assignment.right, Expression::AssignmentExpression(_))
                 && !is_cast_target(assignment.right.span(), f)
         }
-        Expression::BinaryExpression(_) | Expression::SequenceExpression(_) => true,
+        Expression::BinaryExpression(_) => true,
         Expression::LogicalExpression(logical) => {
-            !BinaryLikeExpression::can_inline_logical_expr(logical)
+            !BinaryLikeExpression::can_inline_logical_expr(logical, f)
         }
         Expression::ConditionalExpression(conditional) => match &conditional.test {
             // A cast-parenthesized test is opaque, same as the whole-RHS case above
             test if is_cast_target(test.span(), f) => false,
             Expression::BinaryExpression(_) => true,
             Expression::LogicalExpression(logical) => {
-                !BinaryLikeExpression::can_inline_logical_expr(logical)
+                !BinaryLikeExpression::can_inline_logical_expr(logical, f)
             }
             _ => false,
         },
         Expression::ClassExpression(class) => !class.decorators.is_empty(),
         // Based on https://github.com/prettier/prettier/blob/0273e33fc691e28e4ab3f3c8ee86918b65cf823d/src/language-js/print/assignment.js#L235-L263
         _ if is_left_short => false,
-        _ => get_innermost_expression(right, f).is_some_and(|inner| {
-            matches!(inner.as_ref(), Expression::StringLiteral(_))
-                || is_poorly_breakable_member_or_call_chain(inner, f)
+        _ => get_innermost_expression(right.inner(), f).is_some_and(|inner| {
+            matches!(inner, Expression::StringLiteral(_))
+                || is_poorly_breakable_member_or_call_chain(right, inner, f)
         }),
     }
 }
@@ -870,16 +971,16 @@ fn should_break_after_operator<'a>(
 ///
 /// `None` when the walk reaches a cast target (`!/** @type {T} */ ("s")`): a cast target has no shape.
 /// The caller has already checked the entry node.
-fn get_innermost_expression<'a, 'b>(
-    mut current: &'b AstNode<'a, Expression<'a>>,
+fn get_innermost_expression<'a>(
+    mut current: &'a Expression<'a>,
     f: &JsFormatter<'_, 'a>,
-) -> Option<&'b AstNode<'a, Expression<'a>>> {
+) -> Option<&'a Expression<'a>> {
     loop {
-        let argument = match current.as_ast_nodes() {
-            AstNodes::UnaryExpression(unary) => unary.argument(),
-            AstNodes::TSNonNullExpression(non_null) => non_null.expression(),
-            AstNodes::AwaitExpression(expr) => expr.argument(),
-            AstNodes::YieldExpression(expr) => match expr.argument() {
+        let argument = match current {
+            Expression::UnaryExpression(unary) => &unary.argument,
+            Expression::TSNonNullExpression(non_null) => &non_null.expression,
+            Expression::AwaitExpression(expr) => &expr.argument,
+            Expression::YieldExpression(expr) => match &expr.argument {
                 Some(argument) => argument,
                 None => break,
             },
@@ -921,16 +1022,28 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AssignmentLike<'a, '_> {
             let operator_end = self.commented_operator_position(f);
             let view_limit =
                 operator_end.map(|end| f.context_mut().comments_mut().limit_comments_up_to(end));
-            let is_left_short = formatted_left.write(f, |f| self.write_left(f));
+            let is_left_short = formatted_left.write(f, |f| {
+                let is_left_short = self.write_left(f);
+                // The ones on the line of a computed key's `]`, which the key leaves
+                if let Some(end) = operator_end {
+                    let comments = f.context().comments().comments_before(end);
+                    let len = comments.iter().take_while(|c| !c.preceded_by_newline()).count();
+                    write!(f, FormatTrailingComments::Comments(&comments[..len]));
+                }
+                is_left_short
+            });
             if let Some(view_limit) = view_limit {
                 f.context_mut().comments_mut().restore_view_limit(view_limit);
             }
             let operator_line_run =
-                operator_end.map_or(&[][..], |end| Self::operator_line_run(end, f));
+                operator_end.map_or(&[][..], |end| self.operator_line_run(end, f));
             // A line comment on the operator's line, before it (printed by the left side) or after it (the run):
             // the pending `line_suffix` must be followed by the break, or it flushes past the right-hand side
             let has_line_comment_on_operator_line = !operator_line_run.is_empty()
-                || f.context().comments().printed_line_comment_after(self.left_end()).is_some();
+                || f.comments().printed_line_comment_after(0).is_some_and(|comment| {
+                    comment.span.start >= self.left_span_end().0
+                        && comment.span.start >= self.left_end(f)
+                });
             let left_may_break = formatted_left.may_directly_break();
 
             let left = format_once(move |f| f.write_elements(formatted_left.drain()));
@@ -962,30 +1075,14 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AssignmentLike<'a, '_> {
                 if layout != AssignmentLikeLayout::SuppressedInitializer {
                     self.write_operator(f);
                     if !operator_line_run.is_empty() {
-                        write!(f, [FormatTrailingComments::Comments(operator_line_run)]);
-                        if operator_line_run
-                            .iter()
-                            .any(|c| f.context().comments().is_suppression_comment(c))
-                            && let Some(start) = self.right_start()
-                        {
-                            f.context_mut().comments_mut().mark_suppressed_after_operator(start);
-                        }
+                        write_operator_line_run(operator_line_run, self.right_start(), f);
                     }
                 }
 
                 #[expect(clippy::match_same_arms)]
                 match layout {
                     AssignmentLikeLayout::Fluid => {
-                        let group_id = f.group_id("assignment_like");
-                        write!(
-                            f,
-                            [
-                                group(&indent(&soft_line_break_or_space()))
-                                    .with_group_id(Some(group_id)),
-                                line_suffix_boundary(),
-                                indent_if_group_breaks(&right, group_id)
-                            ]
-                        );
+                        write_fluid_right(&right, "assignment_like", f);
                     }
                     AssignmentLikeLayout::BreakAfterOperator => {
                         // NOTE: Prettier instead lets the comment flush past a fitting right-hand side (prettier#14617 family).
@@ -1040,12 +1137,12 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AssignmentLike<'a, '_> {
 /// Formats an expression and passes the assignment layout to its formatting function if the expressions
 /// formatting rule takes the layout as an option.
 pub struct WithAssignmentLayout<'a, 'b> {
-    expression: &'b AstNode<'a, Expression<'a>>,
+    expression: &'b AstNode<'b, 'a, Expression<'a>>,
     layout: Option<AssignmentLikeLayout>,
 }
 
 pub fn with_assignment_layout<'a, 'b>(
-    expression: &'b AstNode<'a, Expression<'a>>,
+    expression: &'b AstNode<'b, 'a, Expression<'a>>,
     layout: Option<AssignmentLikeLayout>,
 ) -> WithAssignmentLayout<'a, 'b> {
     WithAssignmentLayout { expression, layout }
@@ -1057,8 +1154,8 @@ impl<'a> Format<'a, JsFormatContext<'a>> for WithAssignmentLayout<'a, '_> {
         // which is reached through the shared generated `fmt` (suppression, type casts, parentheses, comments);
         // the span-keyed context slot hands it across that frame.
         // A cast target has no shape; the layout never reaches the arrow inside.
-        if let (Some(layout), AstNodes::ArrowFunctionExpression(arrow)) =
-            (self.layout, self.expression.as_ast_nodes())
+        if let (Some(layout), AstNodeKind::ArrowFunctionExpression(arrow)) =
+            (self.layout, &self.expression.as_kind())
             && !is_cast_target(arrow.span(), f)
         {
             f.context_mut().set_arrow_assignment_layout(arrow.span(), layout);
@@ -1070,11 +1167,36 @@ impl<'a> Format<'a, JsFormatContext<'a>> for WithAssignmentLayout<'a, '_> {
     }
 }
 
+/// Whether a comment ending its line is before a `.` or a `[` of the member or call chain in `expression`.
+fn chain_breaks_at_comment(expression: &Expression<'_>, f: &JsFormatter<'_, '_>) -> bool {
+    LeftSide::Expression(expression).iter().any(|side| {
+        let LeftSide::Expression(side) = side else { return false };
+        let member = match side {
+            Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+            expression => expression.as_member_expression(),
+        };
+        member.is_some_and(|member| {
+            let start = member.object().span().end;
+            let end = match member {
+                MemberExpression::ComputedMemberExpression(_) => {
+                    f.comments().position_after_character(start, b'[')
+                }
+                MemberExpression::StaticMemberExpression(member) => member.property.span.start,
+                MemberExpression::PrivateFieldExpression(member) => member.field.span.start,
+            };
+            f.comments().has_own_line_comment_in_range(start, end)
+        })
+    })
+}
+
 /// A chain that has no calls at all or all of whose calls have no arguments
 /// or have only one which [is_short_argument], except for member call chains
 /// [Prettier applies]: <https://github.com/prettier/prettier/blob/a043ac0d733c4d53f980aa73807a63fc914f23bd/src/language-js/print/assignment.js#L329>
+///
+/// `expression` is the innermost expression of `right`, see [get_innermost_expression].
 fn is_poorly_breakable_member_or_call_chain<'a>(
-    expression: &AstNode<'a, Expression<'a>>,
+    right: &AstNode<'_, 'a, Expression<'a>>,
+    expression: &'a Expression<'a>,
     f: &mut JsFormatter<'_, 'a>,
 ) -> bool {
     let threshold = f.options().line_width.value() / 4;
@@ -1088,10 +1210,11 @@ fn is_poorly_breakable_member_or_call_chain<'a>(
     // Simple head is `JsIdentifierExpression` or `JsThisExpression`
     let mut is_chain_head_simple = false;
 
-    // Keeping track of all call expressions in the chain to check them later
-    let mut call_expressions = vec![];
+    // The outermost call and the number of calls, their nodes are created below once these checks pass
+    let mut first_call = None;
+    let mut call_count = 0;
 
-    let mut expression = expression.as_ast_nodes();
+    let mut expression = expression;
 
     loop {
         // A cast target ends the chain without a simple head
@@ -1099,30 +1222,42 @@ fn is_poorly_breakable_member_or_call_chain<'a>(
             break;
         }
         expression = match expression {
-            AstNodes::TSNonNullExpression(assertion) => assertion.expression().as_ast_nodes(),
-            AstNodes::CallExpression(call_expression) => {
+            Expression::TSNonNullExpression(assertion) => &assertion.expression,
+            Expression::CallExpression(call_expression) => {
                 is_chain = true;
-                let callee = &call_expression.callee();
-                call_expressions.push(call_expression);
-                callee.as_ast_nodes()
+                first_call.get_or_insert(&**call_expression);
+                call_count += 1;
+                &call_expression.callee
             }
-            AstNodes::StaticMemberExpression(node) => {
+            Expression::StaticMemberExpression(node) => {
                 is_chain = true;
-                node.object().as_ast_nodes()
+                &node.object
             }
-            AstNodes::ComputedMemberExpression(node) => {
+            Expression::ComputedMemberExpression(node) => {
                 is_chain = true;
-                node.object().as_ast_nodes()
+                &node.object
             }
-            AstNodes::PrivateFieldExpression(node) => {
+            Expression::PrivateFieldExpression(node) => {
                 is_chain = true;
-                node.object().as_ast_nodes()
+                &node.object
             }
-            AstNodes::ChainExpression(chain) => {
+            Expression::ChainExpression(chain) => {
                 is_chain = true;
-                chain.expression().as_ast_nodes()
+                let element = &chain.expression;
+                if is_cast_target(element.span(), f) {
+                    break;
+                }
+                match element {
+                    ChainElement::CallExpression(call_expression) => {
+                        first_call.get_or_insert(&**call_expression);
+                        call_count += 1;
+                        &call_expression.callee
+                    }
+                    ChainElement::TSNonNullExpression(assertion) => &assertion.expression,
+                    element => element.as_member_expression().unwrap().object(),
+                }
             }
-            AstNodes::IdentifierReference(_) | AstNodes::ThisExpression(_) => {
+            Expression::Identifier(_) | Expression::ThisExpression(_) => {
                 is_chain_head_simple = true;
                 break;
             }
@@ -1135,14 +1270,55 @@ fn is_poorly_breakable_member_or_call_chain<'a>(
     if !is_chain || !is_chain_head_simple {
         return false;
     }
-
-    if call_expressions.is_empty() {
-        return true;
-    }
-
-    if f.comments().has_comment_in_span(call_expressions[0].span) {
+    if first_call.is_some_and(|call| f.comments().has_comment_in_span(call.span)) {
         return false;
     }
+    // A comment ending its line before a `.` or an opener breaks the chain already
+    if f.comments().has_comment_in_span(right.span()) && chain_breaks_at_comment(right, f) {
+        return false;
+    }
+
+    let Some(first_call) = first_call else {
+        return true;
+    };
+
+    // The nodes of the calls, as the checks below need the parents:
+    // the walk of `get_innermost_expression` and the loop above, with the links in the arena
+    let allocator = f.allocator();
+    let right = right.as_kind();
+    let mut node = &right;
+    let mut call_expressions = Vec::with_capacity(call_count);
+    loop {
+        let child = match node {
+            AstNodeKind::CallExpression(call) => {
+                call_expressions.push(call);
+                if call_expressions.len() == call_count {
+                    break;
+                }
+                call.callee()
+            }
+            AstNodeKind::UnaryExpression(expr) => expr.argument(),
+            AstNodeKind::AwaitExpression(expr) => expr.argument(),
+            AstNodeKind::YieldExpression(expr) => match expr.argument() {
+                Some(argument) => argument,
+                None => break,
+            },
+            AstNodeKind::TSNonNullExpression(expr) => expr.expression(),
+            AstNodeKind::StaticMemberExpression(expr) => expr.object(),
+            AstNodeKind::ComputedMemberExpression(expr) => expr.object(),
+            AstNodeKind::PrivateFieldExpression(expr) => expr.object(),
+            AstNodeKind::ChainExpression(chain) => {
+                node = chain.expression().as_kind().in_arena(allocator);
+                continue;
+            }
+            _ => break,
+        };
+        node = child.as_kind().in_arena(allocator);
+    }
+    debug_assert!(
+        call_expressions.len() == call_count
+            && call_expressions.first().is_some_and(|call| ptr::eq(call.inner(), first_call))
+    );
 
     for call_expression in &call_expressions {
         let args = &call_expression.arguments;
@@ -1153,7 +1329,7 @@ fn is_poorly_breakable_member_or_call_chain<'a>(
                 // An embedded template is formatted, so its source length says nothing
                 Some(first_argument) => first_argument.as_expression().is_none_or(|e| {
                     embed_hug(e, Some(call_expression), f).is_some()
-                        || !is_short_argument(e, threshold, f)
+                        || !is_short_argument(e, threshold, &call_expression.callee, f)
                 }),
                 None => false,
             },
@@ -1166,35 +1342,54 @@ fn is_poorly_breakable_member_or_call_chain<'a>(
 
         let is_breakable_type_arguments = call_expression
             .type_arguments()
-            .is_some_and(|type_arguments| is_complex_type_arguments(type_arguments, f));
+            .is_some_and(|type_arguments| is_complex_type_arguments(&type_arguments, f));
 
         if is_breakable_type_arguments {
             return false;
         }
     }
 
-    !is_member_call_chain(call_expressions[0], f)
+    call_expressions.first().is_some_and(|call| !is_member_call_chain(call, f))
 }
 
 /// This function checks if [`Argument`] is short
 /// We need it to decide if [`CallExpression`] with the argument is breakable or not
 /// If the argument is short the function call isn't breakable
 /// [Prettier applies]: <https://github.com/prettier/prettier/blob/0273e33fc691e28e4ab3f3c8ee86918b65cf823d/src/language-js/utils/index.js#L433-L484>
-fn is_short_argument(argument: &Expression, threshold: u16, f: &JsFormatter) -> bool {
+///
+/// A string or template whose whitespace is collapsed by Tailwind sorting under `callee`
+/// is measured as printed, as Prettier measures the plugin's output.
+fn is_short_argument(
+    argument: &Expression,
+    threshold: u16,
+    callee: &Expression,
+    f: &JsFormatter,
+) -> bool {
+    // Decided by `callee` alone: a Tailwind one pushes its context, a non-Tailwind one hides an outer one
+    let collapses_tailwind_whitespace =
+        || tailwind_context_for_callee(callee, f).is_some_and(|ctx| !ctx.preserve_whitespace);
+
     match argument {
-        Expression::Identifier(identifier) => identifier.name.len() <= threshold as usize,
+        Expression::Identifier(identifier) => identifier.name.width() <= threshold as usize,
         Expression::UnaryExpression(unary_expression) => {
-            is_short_argument(&unary_expression.argument, threshold, f)
+            is_short_argument(&unary_expression.argument, threshold, callee, f)
         }
-        Expression::RegExpLiteral(regex) => regex.regex.pattern.text.len() <= threshold as usize,
+        Expression::RegExpLiteral(regex) => regex.regex.pattern.text.width() <= threshold as usize,
         Expression::StringLiteral(literal) => {
             let formatter = FormatLiteralStringToken::new(
                 f.source_text().text_for(literal.as_ref()),
                 false,
                 StringLiteralParentKind::Expression,
             );
+            let text = formatter.clean_text(f);
 
-            formatter.clean_text(f).width() <= threshold as usize
+            let width = if collapses_tailwind_whitespace() {
+                // Opening and closing quotes, and the classes
+                2 + collapsed_class_list_width(&text[1..text.len() - 1])
+            } else {
+                text.width()
+            };
+            width <= threshold as usize
         }
         Expression::TemplateLiteral(literal) => {
             // Besides checking length exceed we also need to check that the template doesn't have any expressions.
@@ -1202,12 +1397,16 @@ fn is_short_argument(argument: &Expression, threshold: u16, f: &JsFormatter) -> 
             // Prettier: https://github.com/prettier/prettier/blob/a043ac0d733c4d53f980aa73807a63fc914f23bd/src/language-js/print/assignment.js#L402-L405
             literal.quasis.len() == 1 && {
                 let raw = literal.quasis[0].value.raw;
-                raw.len() <= threshold as usize && !raw.contains('\n')
+                if collapses_tailwind_whitespace() {
+                    collapsed_class_list_width(&raw) <= threshold as usize
+                } else {
+                    raw.width() <= threshold as usize && !raw.contains('\n')
+                }
             }
         }
         Expression::CallExpression(call) => {
             call.arguments.is_empty()
-                && matches!(&call.callee, Expression::Identifier(ident) if ident.name.len() <= (threshold as usize).saturating_sub(2))
+                && matches!(&call.callee, Expression::Identifier(ident) if ident.name.width() <= (threshold as usize).saturating_sub(2))
         }
         Expression::ThisExpression(_)
         | Expression::NullLiteral(_)
@@ -1224,7 +1423,7 @@ fn is_short_argument(argument: &Expression, threshold: u16, f: &JsFormatter) -> 
 ///
 /// <https://github.com/prettier/prettier/blob/a043ac0d733c4d53f980aa73807a63fc914f23bd/src/language-js/print/assignment.js#L432-L459>
 fn is_complex_type_arguments<'a>(
-    type_arguments: &AstNode<'a, TSTypeParameterInstantiation<'a>>,
+    type_arguments: &AstNode<'_, 'a, TSTypeParameterInstantiation<'a>>,
     f: &mut JsFormatter<'_, 'a>,
 ) -> bool {
     let params = &type_arguments.params;

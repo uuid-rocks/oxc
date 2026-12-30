@@ -154,6 +154,12 @@ source: crates/oxc_linter/src/tester.rs
 
   ⚠ eslint(sort-keys): Object keys should be sorted
    ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {a:1, b:3, [a]: -1, c:2}
+   ·           ────────────────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
  1 │ var obj = {a:1, c:{y:1, x:1}, b:1}
    ·           ────────────────────────
    ╰────
@@ -800,12 +806,7 @@ source: crates/oxc_linter/src/tester.rs
   4 │ │                                   d: 2,
   5 │ │   
   6 │ │                                   z() {
-  7 │ │   
-  8 │ │                                   },
-  9 │ │                                   f: 3,
- 10 │ │                                   /*
- 11 │ │   
- 12 │ │   
+... · │   
  13 │ │                                   */
  14 │ │                                   [a+b]: 1,
  15 │ │                                   b: 1,
@@ -893,3 +894,66 @@ source: crates/oxc_linter/src/tester.rs
    ·           ─────────────────────────────
    ╰────
   help: Replace `"\uD800": 1, "b": 2, "A": 3` with `"A": 3, "b": 2, "\uD800": 1`.
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:21]
+ 1 │ export const obj5 = {a: 1, ["c"]: 3, b: 2};
+   ·                     ──────────────────────
+   ╰────
+  help: Replace `a: 1, ["c"]: 3, b: 2` with `a: 1, b: 2, ["c"]: 3`.
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:44]
+ 1 │ const S = Symbol("s"); export const obj6 = {a: 1, [S]: 3, b: 2};
+   ·                                            ────────────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {[c]:1, b:2}
+   ·           ────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {[(c)]:1, b:2}
+   ·           ──────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {c:1, [a]:2, b:3}
+   ·           ─────────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {[c]:1, [B]:2}
+   ·           ──────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:11]
+ 1 │ var obj = {[a10]:1, [a2]:2}
+   ·           ─────────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:13]
+ 1 │ const obj = {z: 1, ['b']: 2, a: 3}
+   ·             ──────────────────────
+   ╰────
+  help: Replace `z: 1, ['b']: 2, a: 3` with `a: 3, ['b']: 2, z: 1`.
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:13]
+ 1 │ const obj = {z: 1, [name]: 2, b: 3, a: 4}
+   ·             ─────────────────────────────
+   ╰────
+
+  ⚠ eslint(sort-keys): Object keys should be sorted
+   ╭─[sort_keys.tsx:1:13]
+ 1 │ const obj = {b: 1, a: 2, ['x']: 3}
+   ·             ──────────────────────
+   ╰────
+  help: Replace `b: 1, a: 2` with `a: 2, b: 1`.

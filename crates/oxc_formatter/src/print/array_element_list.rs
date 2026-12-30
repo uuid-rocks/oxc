@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use oxc_allocator::ArenaVec;
 use oxc_ast::ast::*;
 use oxc_formatter_core::{Format, GroupId};
@@ -6,24 +8,19 @@ use oxc_span::GetSpan;
 use crate::{
     FormatTrailingCommas,
     ast_nodes::AstNode,
-    formatter::{
-        JsFormatContext, JsFormatter,
-        prelude::*,
-        separated::FormatSeparatedIter,
-        trivia::{DanglingIndentMode, FormatDanglingComments},
-    },
-    utils::array::write_array_node,
+    formatter::{JsFormatContext, JsFormatter, prelude::*, separated::FormatSeparatedIter},
+    utils::array::{write_array_node, write_unclaimed_comments},
     write,
 };
 
 pub struct ArrayElementList<'a, 'b> {
-    elements: &'b AstNode<'a, ArenaVec<'a, ArrayExpressionElement<'a>>>,
+    elements: &'b AstNode<'b, 'a, ArenaVec<'a, ArrayExpressionElement<'a>>>,
     group_id: Option<GroupId>,
 }
 
 impl<'a, 'b> ArrayElementList<'a, 'b> {
     pub fn new(
-        elements: &'b AstNode<'a, ArenaVec<'a, ArrayExpressionElement<'a>>>,
+        elements: &'b AstNode<'b, 'a, ArenaVec<'a, ArrayExpressionElement<'a>>>,
         group_id: GroupId,
     ) -> Self {
         Self { elements, group_id: Some(group_id) }
@@ -32,17 +29,30 @@ impl<'a, 'b> ArrayElementList<'a, 'b> {
 
 impl<'a> Format<'a, JsFormatContext<'a>> for ArrayElementList<'a, '_> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
-        let layout =
-            if can_concisely_print_array_list(self.elements.parent().span(), self.elements, f) {
-                ArrayLayout::Fill
-            } else {
-                ArrayLayout::OnePerLine
-            };
+        let array_span = self.elements.parent().span();
+        let layout = if can_concisely_print_array_list(array_span, self.elements, f) {
+            ArrayLayout::Fill
+        } else {
+            ArrayLayout::OnePerLine
+        };
 
         match layout {
             ArrayLayout::Fill => {
                 let trailing_separator = FormatTrailingCommas::ES5.trailing_separator(f.options());
 
+                let break_before = |span: Span| {
+                    format_with(move |f| {
+                        if f.lines_before(span) > 1 {
+                            write!(f, empty_line());
+                        } else if f.comments().starts_with_comment_line(span.start) {
+                            write!(f, hard_line_break());
+                        } else {
+                            write!(f, soft_line_break_or_space());
+                        }
+                    })
+                };
+
+                let ends_line = Cell::new(false);
                 let mut filler = f.fill();
 
                 // Using format_separated is valid in this case as can_print_fill does not allow holes
@@ -50,44 +60,42 @@ impl<'a> Format<'a, JsFormatContext<'a>> for ArrayElementList<'a, '_> {
                     .with_trailing_separator(trailing_separator)
                     .with_group_id(self.group_id)
                 {
+                    let span = element.span();
+                    // A comment ending its line behind a `,` ends the fill, so it keeps its line if the array breaks:
+                    // with an element joined behind it, a second pass takes it for that element's and fills differently
+                    if ends_line.get() {
+                        filler.finish();
+                        write!(f, break_before(span));
+                        filler = f.fill();
+                    }
                     filler.entry(
+                        &break_before(span),
                         &format_with(|f| {
-                            if f.lines_before(element.span()) > 1 {
-                                write!(f, empty_line());
-                            } else if f
-                                .comments()
-                                .has_leading_own_line_comment(element.span().start)
-                            {
-                                write!(f, hard_line_break());
-                            } else {
-                                write!(f, soft_line_break_or_space());
-                            }
+                            write!(f, element);
+                            // Runs for every element: search only if a comment was printed behind it
+                            let comments = f.comments();
+                            ends_line.set(
+                                comments
+                                    .printed_comments()
+                                    .last()
+                                    .is_some_and(|c| c.span.start >= span.end)
+                                    && !comments.comments_behind_comma(span.end, false).is_empty(),
+                            );
                         }),
-                        &element,
                     );
                 }
 
                 filler.finish();
+                write_unclaimed_comments(array_span.end - 1, f);
             }
             ArrayLayout::OnePerLine => write_array_node(
-                self.elements.len(),
-                self.elements.iter().map(|e| if e.is_elision() { None } else { Some(e) }),
+                array_span,
+                None,
+                self.elements.iter(),
+                ArrayExpressionElement::is_elision,
                 f,
             ),
         }
-
-        // Comments that no element consumed as a trailing comment
-        // (e.g. after a trailing hole: `[,, /* comment */]`)
-        // would otherwise escape the brackets; print them right before the `]` like Prettier
-        let dangling_comments =
-            f.context().comments().comments_before(self.elements.parent().span().end);
-        write!(
-            f,
-            FormatDanglingComments::Comments {
-                comments: dangling_comments,
-                indent: DanglingIndentMode::None
-            }
-        );
     }
 }
 
@@ -133,8 +141,6 @@ pub fn can_concisely_print_array_list(
 
     let comments = f.comments();
 
-    let mut comments_iter = comments.comments_before_iter(array_expression_span.end);
-
     for item in list {
         match item {
             ArrayExpressionElement::NumericLiteral(_) => {}
@@ -144,7 +150,8 @@ pub fn can_concisely_print_array_list(
 
                 if !signed
                     || !matches!(argument, Expression::NumericLiteral(_))
-                    || has_comment_inside_unary(&mut comments_iter, unary_expr.span)
+                    // `-(/* comment */ 1)`
+                    || comments.has_any_comment_in_range(unary_expr.span.start, unary_expr.span.end)
                 {
                     return false;
                 }
@@ -162,26 +169,13 @@ pub fn can_concisely_print_array_list(
     //   // This is fine
     //   thats
     // ]
+    //
+    // [ // Also fine, it moves to its own line
+    //   a,
+    // ]
     // ```
 
     !comments
-        .comments_before_iter(array_expression_span.end)
+        .all_comments_in_range(list[0].span().start, array_expression_span.end)
         .any(|comment| comment.is_line() && !comment.preceded_by_newline())
-}
-
-// ```js
-// - (/* comment */ 1)
-//    ^^^^^^^^^^^^ // This is a unary expression with a comment inside
-// ```
-fn has_comment_inside_unary<'a>(
-    comments_iter: &mut impl Iterator<Item = &'a Comment>,
-    unary_expr_span: Span,
-) -> bool {
-    // `comments_iter` is avoid repeatedly iterating over the same comments from the start
-    for comment in comments_iter.by_ref() {
-        if comment.span.start > unary_expr_span.start {
-            return unary_expr_span.contains_inclusive(comment.span);
-        }
-    }
-    false
 }

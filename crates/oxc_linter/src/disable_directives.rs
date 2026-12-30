@@ -1,12 +1,17 @@
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell, hash::BuildHasher};
 
 use itertools::Itertools;
 use oxc_ast::Comment;
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
+use oxc_syntax::line_terminator::is_line_terminator;
 use rust_lapper::{Interval, Lapper};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use crate::{FixKind, fixer::Fix};
+use crate::{
+    FixKind,
+    fixer::{Fix, Message, PossibleFixes},
+};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum DirectivePrefix {
@@ -36,6 +41,19 @@ impl DirectivePrefix {
         match self {
             Self::Eslint => "eslint-enable",
             Self::Oxlint => "oxlint-enable",
+        }
+    }
+
+    /// Kind of fix used to remove an unused directive with this prefix.
+    ///
+    /// `oxlint-` directives are only read by oxlint, so removing them is safe.
+    /// `eslint-` directives may still be needed by ESLint (e.g. for rules oxlint
+    /// does not support), so removing them is only a suggestion.
+    #[must_use]
+    pub const fn unused_directive_fix_kind(self) -> FixKind {
+        match self {
+            Self::Eslint => FixKind::Suggestion,
+            Self::Oxlint => FixKind::Fix,
         }
     }
 
@@ -198,18 +216,27 @@ pub struct RuleCommentRule {
     pub name_span: Span,
 }
 
+// A newline inside a block comment can trigger automatic semicolon insertion.
+fn preserve_line_terminators(text: &str, fallback: &'static str) -> Cow<'static, str> {
+    let newlines: String = text.chars().filter(|&ch| is_line_terminator(ch)).collect();
+    if newlines.is_empty() { Cow::Borrowed(fallback) } else { Cow::Owned(newlines) }
+}
+
 impl RuleCommentRule {
     #[expect(clippy::cast_possible_truncation)] // for `as u32`
     pub fn create_fix(&self, source_text: &str, comment_span: Span) -> Fix {
+        let remove = |span: Span| {
+            Fix::new(preserve_line_terminators(span.source_text(source_text), ""), span)
+                .with_kind(self.directive_prefix.unused_directive_fix_kind())
+        };
         let before_source =
             &source_text[comment_span.start as usize..self.name_span.start as usize];
         let before_trimmed = before_source.trim_end();
         if before_trimmed.ends_with(',') {
-            return Fix::delete(Span::new(
+            return remove(Span::new(
                 comment_span.start + before_trimmed.len() as u32 - 1,
                 self.name_span.end,
-            ))
-            .with_kind(FixKind::Suggestion);
+            ));
         }
 
         let after_source = &source_text[self.name_span.end as usize..comment_span.end as usize];
@@ -217,32 +244,34 @@ impl RuleCommentRule {
         let whitespace_after = after_source.len() - after_trimmed.len();
         if let Some(after_comma) = after_trimmed.strip_prefix(',') {
             let whitespace_after_comma = after_comma.len() - after_comma.trim_start().len();
-            return Fix::delete(Span::new(
+            return remove(Span::new(
                 self.name_span.start,
                 self.name_span.end + whitespace_after as u32 + 1 + whitespace_after_comma as u32,
-            ))
-            .with_kind(FixKind::Suggestion);
+            ));
         }
 
+        // A leading hyphen can be part of the next rule. Match the same
+        // description separators as `collect_rule_names`.
+        let description = after_trimmed
+            .strip_prefix('-')
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with(char::is_whitespace));
         if whitespace_after > 0
             && !after_trimmed.is_empty()
-            && !after_trimmed.starts_with('-')
-            && !after_trimmed.starts_with("*/")
+            && !description
+            && after_trimmed != "*/"
         {
-            return Fix::delete(Span::new(
+            return remove(Span::new(
                 self.name_span.start,
                 self.name_span.end + whitespace_after as u32,
-            ))
-            .with_kind(FixKind::Suggestion);
+            ));
         }
 
         let whitespace_before = before_source.len() - before_trimmed.len();
-        if whitespace_before > 0 && self.previous_token_is_rule(before_trimmed) {
-            return Fix::delete(Span::new(
+        if whitespace_before > 0 && Self::has_previous_rule(before_trimmed) {
+            return remove(Span::new(
                 self.name_span.start - whitespace_before as u32,
                 self.name_span.end,
-            ))
-            .with_kind(FixKind::Suggestion);
+            ));
         }
 
         unreachable!(
@@ -250,15 +279,9 @@ impl RuleCommentRule {
         );
     }
 
-    fn previous_token_is_rule(&self, text: &str) -> bool {
-        let Some(token) =
-            text.rsplit(|ch: char| ch == ',' || ch.is_whitespace()).find(|token| !token.is_empty())
-        else {
-            return false;
-        };
-
-        let directive_name = self.directive_prefix.disable_directive_name();
-        !matches!(token.strip_prefix(directive_name), Some("" | "-next-line" | "-line"))
+    fn has_previous_rule(text: &str) -> bool {
+        let content = text.strip_prefix("//").or_else(|| text.strip_prefix("/*")).unwrap_or(text);
+        content.trim_start().contains(char::is_whitespace)
     }
 }
 
@@ -286,6 +309,27 @@ pub struct DisableRuleComment {
     pub r#type: RuleCommentType,
 }
 
+impl DisableRuleComment {
+    /// Remove the comment, preserving separators when it shares a line with code.
+    pub fn create_fix(&self, source_text: &str) -> Fix {
+        let has_code_before = source_text[..self.span.start as usize]
+            .rsplit(is_line_terminator)
+            .next()
+            .is_some_and(|text| !text.trim().is_empty());
+        let has_code_after = source_text[self.span.end as usize..]
+            .split(is_line_terminator)
+            .next()
+            .is_some_and(|text| !text.trim().is_empty());
+        let replacement = if has_code_before || has_code_after {
+            preserve_line_terminators(self.span.source_text(source_text), " ")
+        } else {
+            Cow::Borrowed("")
+        };
+        Fix::new(replacement, self.fix_span)
+            .with_kind(self.directive_prefix.unused_directive_fix_kind())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DisableDirectives {
     /// All the disabled rules with their corresponding covering spans
@@ -296,14 +340,38 @@ pub struct DisableDirectives {
     unused_enable_comments: Box<[(DirectivePrefix, Option<String>, Span)]>,
     /// Spans of used enable directives, to filter out unused
     used_disable_comments: RefCell<Vec<DisabledRule>>,
+    /// Hash of the source text these directives were built from, if recorded
+    source_hash: Option<u64>,
 }
 
 impl DisableDirectives {
+    /// Record the source text these directives were built from, so that fixes for
+    /// unused directives can later be skipped if the file has changed since.
+    pub fn record_source(&mut self, source_text: &str) {
+        self.source_hash = Some(FxBuildHasher.hash_one(source_text));
+    }
+
+    /// Whether `source_text` is the recorded source these directives were built from.
+    pub fn matches_source(&self, source_text: &str) -> bool {
+        self.source_hash == Some(FxBuildHasher.hash_one(source_text))
+    }
+
     fn mark_disable_directive_used(&self, disable_directive: DisabledRule) {
         self.used_disable_comments.borrow_mut().push(disable_directive);
     }
 
+    /// Mark every disable directive as used, so that none are reported or removed as unused.
+    pub fn mark_all_disable_directives_used(&self) {
+        self.used_disable_comments
+            .borrow_mut()
+            .extend(self.intervals.iter().map(|interval| interval.val.clone()));
+    }
+
     pub fn contains(&self, rule_name: &str, span: Span) -> bool {
+        self.matches_rule(rule_name, span, true)
+    }
+
+    pub(crate) fn matches_rule(&self, rule_name: &str, span: Span, mark_used: bool) -> bool {
         // For `eslint-disable-next-line` and `eslint-disable-line` directives, we only check
         // if the diagnostic's starting position falls within the disabled interval.
         // This prevents suppressing diagnostics for larger constructs (like functions) that
@@ -313,8 +381,15 @@ impl DisableDirectives {
         // we check if any part of the diagnostic span overlaps with the disabled interval.
         // This ensures that diagnostics starting before the disable comment (like no-empty-file)
         // are still suppressed.
+        // Plugins can report a position without a range. A half-open interval
+        // lookup would miss such a point at column zero or the end of the line.
+        let (start, end) = if span.is_empty() {
+            (span.start.saturating_sub(1), span.end.saturating_add(1))
+        } else {
+            (span.start, span.end)
+        };
         let mut has_match = false;
-        for interval in self.intervals.find(span.start, span.end) {
+        for interval in self.intervals.find(start, end) {
             // Check if this rule should be disabled
             let rule_matches = match &interval.val {
                 DisabledRule::All { .. } => true,
@@ -343,7 +418,10 @@ impl DisableDirectives {
             }
 
             // Check if the diagnostic span is covered by this interval
-            let span_covered = if interval.val.is_next_line() {
+            let span_covered = if span.is_empty() {
+                interval.start < interval.stop
+                    && (interval.start..=interval.stop).contains(&span.start)
+            } else if interval.val.is_next_line() {
                 // For next-line directives, only check if the diagnostic starts within the interval
                 // We intentionally only check span.start (not span.end) to avoid suppressing
                 // diagnostics for large constructs that merely contain the disabled line
@@ -357,6 +435,9 @@ impl DisableDirectives {
             };
 
             if span_covered {
+                if !mark_used {
+                    return true;
+                }
                 self.mark_disable_directive_used(interval.val.clone());
                 has_match = true;
             }
@@ -444,7 +525,7 @@ pub struct DisableDirectivesBuilder {
     /// Which directive prefixes should be recognized.
     respect_eslint_disable_directives: bool,
     /// All the disabled rules with their corresponding covering spans
-    intervals: Lapper<u32, DisabledRule>,
+    intervals: Vec<Interval<u32, DisabledRule>>,
     /// Start of `eslint-disable` or `oxlint-disable`
     disable_all_start: Option<(u32, DirectivePrefix, Span, Span)>,
     /// Start of `eslint-disable` or `oxlint-disable` rule_name`
@@ -459,7 +540,7 @@ impl DisableDirectivesBuilder {
     pub fn new() -> Self {
         Self {
             respect_eslint_disable_directives: true,
-            intervals: Lapper::new(vec![]),
+            intervals: Vec::new(),
             disable_all_start: None,
             disable_start_map: FxHashMap::default(),
             disable_rule_comments: vec![],
@@ -479,16 +560,33 @@ impl DisableDirectivesBuilder {
     pub fn build(mut self, source_text: &str, comments: &[Comment]) -> DisableDirectives {
         self.build_impl(source_text, comments);
 
+        // Lapper::insert rebuilds the index on every insertion and puts equal ranges
+        // before existing ones. Reverse before the stable sort to preserve that order.
+        self.intervals.reverse();
         DisableDirectives {
-            intervals: self.intervals,
+            intervals: Lapper::new(self.intervals),
             disable_rule_comments: self.disable_rule_comments.into_boxed_slice(),
             unused_enable_comments: self.unused_enable_comments.into_boxed_slice(),
             used_disable_comments: RefCell::new(Vec::new()),
+            source_hash: None,
         }
     }
 
     fn add_interval(&mut self, start: u32, stop: u32, val: DisabledRule) {
-        self.intervals.insert(Interval { start, stop, val });
+        self.intervals.push(Interval { start, stop, val });
+    }
+
+    fn line_start(source: &str, offset: usize) -> usize {
+        let before = &source[..offset];
+        before.len() - before.rsplit(is_line_terminator).next().unwrap_or_default().len()
+    }
+
+    fn next_line_start(source: &str, offset: usize) -> usize {
+        let Some((pos, newline)) = source[offset..].match_indices(is_line_terminator).next() else {
+            return source.len();
+        };
+        let end = offset + pos + newline.len();
+        end + usize::from(newline == "\r" && source.as_bytes().get(end) == Some(&b'\n'))
     }
 
     /// Computes the fix span for a disable-directive comment.
@@ -497,23 +595,16 @@ impl DisableDirectivesBuilder {
     /// span that covers the entire line (including leading whitespace and the
     /// trailing newline). Otherwise returns the comment's full outer span
     /// (including `//` or `/* */` delimiters).
-    ///
-    /// This span is stored in [`DisabledRule`] so that `Fix::delete(span)`
-    /// produces the correct edit without any extra post-processing in callers.
     #[expect(clippy::cast_possible_truncation)]
     pub(crate) fn compute_comment_fix_span(comment: &Comment, source_text: &str) -> Span {
         let outer_start = comment.span.start as usize;
         let outer_end = comment.span.end as usize;
 
-        // Find the start of the current line (character after the preceding `\n`, or 0).
-        let line_start = source_text[..outer_start].rfind('\n').map_or(0, |i| i + 1);
-
-        // Find the end of the current line, including the newline character itself.
-        let line_end =
-            source_text[outer_end..].find('\n').map_or(source_text.len(), |i| outer_end + i + 1);
+        let line_start = Self::line_start(source_text, outer_start);
+        let line_end = Self::next_line_start(source_text, outer_end);
 
         let before_on_line = &source_text[line_start..outer_start];
-        let after_on_line = source_text[outer_end..line_end].trim_end_matches(['\r', '\n']);
+        let after_on_line = &source_text[outer_end..line_end];
 
         if before_on_line.trim().is_empty() && after_on_line.trim().is_empty() {
             // The comment is the only meaningful content on the line – the fix
@@ -606,19 +697,10 @@ impl DisableDirectivesBuilder {
                     }
                 }
                 DirectiveKind::DisableNextLine => {
-                    // Get the span up to the next new line
-                    let mut stop = comment_span.end;
-                    let mut lines_after_comment_end =
-                        source_text[comment_span.end as usize..].split_inclusive('\n');
-
-                    if let Some(rest_of_line) = lines_after_comment_end.next() {
-                        stop += rest_of_line.len() as u32;
-                    }
-
-                    if let Some(next_line) = lines_after_comment_end.next() {
-                        let next_line_trimmed = next_line.trim_end_matches(['\n', '\r']);
-                        stop += next_line_trimmed.len() as u32;
-                    }
+                    let next = Self::next_line_start(source_text, outer_span.end as usize);
+                    let stop = source_text[next..]
+                        .find(is_line_terminator)
+                        .map_or(source_len, |pos| (next + pos) as u32);
 
                     if rule_names.is_empty() {
                         self.add_interval(
@@ -669,11 +751,7 @@ impl DisableDirectivesBuilder {
                     }
                 }
                 DirectiveKind::DisableLine => {
-                    // Get the span between the preceding newline to this comment
-                    let start = source_text[..comment_span.start as usize]
-                        .lines()
-                        .next_back()
-                        .map_or(0, |line| comment_span.start - line.len() as u32);
+                    let start = Self::line_start(source_text, outer_span.start as usize) as u32;
                     let stop = comment_span.start;
 
                     if rule_names.is_empty() {
@@ -726,14 +804,20 @@ impl DisableDirectivesBuilder {
                 }
                 DirectiveKind::Enable => {
                     if rule_names.is_empty() {
-                        if let Some((start, disable_prefix, _, _)) = self.disable_all_start.take() {
+                        if let Some((
+                            start,
+                            disable_prefix,
+                            disable_comment_span,
+                            disable_fix_span,
+                        )) = self.disable_all_start.take()
+                        {
                             self.add_interval(
                                 start,
                                 comment_span.start,
                                 DisabledRule::All {
                                     directive_prefix: disable_prefix,
-                                    comment_span: outer_span,
-                                    fix_span: comment_fix_span,
+                                    comment_span: disable_comment_span,
+                                    fix_span: disable_fix_span,
                                     is_next_line: false,
                                 },
                             );
@@ -745,8 +829,13 @@ impl DisableDirectivesBuilder {
                         // `eslint-enable rule-name1, rule-name2`
                         for (rule_name, name_span) in rule_names {
                             let name_span = name_span.move_right(rule_list_start);
-                            if let Some((start, disable_prefix, _, _, _)) =
-                                self.disable_start_map.remove(rule_name)
+                            if let Some((
+                                start,
+                                disable_prefix,
+                                disable_name_span,
+                                disable_comment_span,
+                                disable_fix_span,
+                            )) = self.disable_start_map.remove(rule_name)
                             {
                                 self.add_interval(
                                     start,
@@ -754,9 +843,9 @@ impl DisableDirectivesBuilder {
                                     DisabledRule::Single {
                                         directive_prefix: disable_prefix,
                                         rule_name: rule_name.to_string(),
-                                        name_span,
-                                        comment_span: outer_span,
-                                        fix_span: comment_fix_span,
+                                        name_span: disable_name_span,
+                                        comment_span: disable_comment_span,
+                                        fix_span: disable_fix_span,
                                         is_next_line: false,
                                     },
                                 );
@@ -1341,53 +1430,64 @@ semi*/
     }
 }
 
-/// Create diagnostics for unused disable directives.
+/// Create messages for unused disable and enable directives.
 ///
-/// This utility function generates `OxcDiagnostic` instances for:
-/// - Unused disable directives (no problems were reported)
-/// - Unused enable directives (no matching disable directives)
-///
-/// # Arguments
-/// * `directives` - The disable directives to check for unused comments
-/// * `severity` - The severity level (Warn or Deny) for the diagnostics
-///
-/// # Returns
-/// A vector of diagnostics for all unused directives
-pub fn create_unused_directives_diagnostics(
+/// With `fix`, unused disable directives get a fix that removes them when the given
+/// [`FixKind`] allows it. Fixes are computed against the given source text, which must
+/// be the source the directives were built from.
+pub fn create_unused_directives_messages(
     directives: &DisableDirectives,
     severity: crate::AllowWarnDeny,
-) -> Vec<oxc_diagnostics::OxcDiagnostic> {
-    use oxc_diagnostics::OxcDiagnostic;
-
-    let mut diagnostics = Vec::new();
-
+    fix: Option<(FixKind, &str)>,
+) -> Vec<Message> {
+    let fix_message = "remove unused disable directive";
     let severity = if severity == crate::AllowWarnDeny::Deny {
         oxc_diagnostics::Severity::Error
     } else {
         oxc_diagnostics::Severity::Warning
     };
+    let diagnostic = |message: String, span: Span| {
+        OxcDiagnostic::warn(message).with_label(span).with_severity(severity)
+    };
+
+    let mut messages = Vec::new();
 
     // Report unused disable comments
     let unused_disable = directives.collect_unused_disable_comments();
     for unused_comment in unused_disable {
         let span = unused_comment.span;
+        let prefix = unused_comment.directive_prefix;
+        let fix_source_text = fix
+            .filter(|(kind, _)| kind.can_apply(prefix.unused_directive_fix_kind()))
+            .map(|(_, source_text)| source_text);
         match unused_comment.r#type {
             RuleCommentType::All => {
-                diagnostics.push(
-                    OxcDiagnostic::warn(unused_comment.directive_prefix.unused_disable_message())
-                        .with_label(span)
-                        .with_severity(severity),
-                );
+                let fixes = if let Some(source_text) = fix_source_text {
+                    PossibleFixes::Single(
+                        unused_comment.create_fix(source_text).with_message(fix_message),
+                    )
+                } else {
+                    PossibleFixes::None
+                };
+                messages
+                    .push(Message::new(diagnostic(prefix.unused_disable_message(), span), fixes));
             }
             RuleCommentType::Single(rules) => {
                 for rule in rules {
-                    let rule_message =
-                        rule.directive_prefix.unused_disable_rule_message(&rule.rule_name);
-                    diagnostics.push(
-                        OxcDiagnostic::warn(rule_message)
-                            .with_label(rule.name_span)
-                            .with_severity(severity),
-                    );
+                    let fixes = if let Some(source_text) = fix_source_text {
+                        PossibleFixes::Single(
+                            rule.create_fix(source_text, span).with_message(fix_message),
+                        )
+                    } else {
+                        PossibleFixes::None
+                    };
+                    messages.push(Message::new(
+                        diagnostic(
+                            rule.directive_prefix.unused_disable_rule_message(&rule.rule_name),
+                            rule.name_span,
+                        ),
+                        fixes,
+                    ));
                 }
             }
         }
@@ -1401,32 +1501,59 @@ pub fn create_unused_directives_diagnostics(
         } else {
             directive_prefix.unused_enable_message()
         };
-        diagnostics.push(OxcDiagnostic::warn(message).with_label(*span).with_severity(severity));
+        messages.push(Message::new(diagnostic(message, *span), PossibleFixes::None));
     }
 
-    diagnostics
+    messages
 }
 
 #[cfg(test)]
 mod tests {
     use oxc_allocator::Allocator;
     use oxc_ast::Comment;
-    use oxc_parser::Parser;
+    use oxc_diagnostics::OxcDiagnostic;
+    use oxc_parser::Source;
     use oxc_semantic::{Semantic, SemanticBuilder};
     use oxc_span::{SourceType, Span};
 
     use crate::disable_directives::{
         DirectivePrefix, DisabledRule, RuleCommentRule, RuleCommentType,
     };
+    use crate::fixer::{Fixer, Message, PossibleFixes};
 
     use super::{DisableDirectives, DisableDirectivesBuilder};
 
-    fn process_source<'a>(allocator: &'a Allocator, source_text: &'a str) -> Semantic<'a> {
+    fn process_source<'a>(allocator: &'a Allocator, source_text: &str) -> Semantic<'a> {
         let source_type = SourceType::default();
-        let parser_ret = Parser::new(allocator, source_text, source_type).parse();
+        let parser_ret = Source::from_str(source_text, source_type, allocator).parse();
         assert!(parser_ret.diagnostics.is_empty());
         let semantic_ret = SemanticBuilder::new_linter().build(allocator.alloc(parser_ret.program));
         semantic_ret.semantic
+    }
+
+    #[test]
+    fn test_fix_unused_disable_directives_inline() {
+        for prefix in ["eslint", "oxlint"] {
+            for line_terminator in ["", "\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+                let source_text = format!(
+                    "function f() {{ return/* {prefix}-disable no-debugger{line_terminator}*/42; }}"
+                );
+                let allocator = Allocator::default();
+                let semantic = process_source(&allocator, &source_text);
+                let directives =
+                    DisableDirectivesBuilder::new().build(&source_text, semantic.comments());
+                let unused_comments = directives.collect_unused_disable_comments();
+                let fix = unused_comments[0].create_fix(&source_text);
+                let messages = vec![Message::new(
+                    OxcDiagnostic::warn("Unused directive"),
+                    PossibleFixes::Single(fix),
+                )];
+                let result = Fixer::new(&source_text, messages, Some(SourceType::default())).fix();
+                let separator = if line_terminator.is_empty() { " " } else { line_terminator };
+                assert_eq!(result.fixed_code, format!("function f() {{ return{separator}42; }}"));
+                assert_eq!(result.messages, []);
+            }
+        }
     }
 
     /// Replicates the `compute_comment_fix_span` logic for use in tests.
@@ -1696,6 +1823,25 @@ mod tests {
                 assert_eq!(comment.r#type, RuleCommentType::All);
             },
         );
+
+        test_directives(
+            |prefix| {
+                format!(
+                    "// {prefix}-disable-next-line no-debugger, no-alert, no-console\ndebugger;"
+                )
+            },
+            |source, _, directives| {
+                let start = u32::try_from(source.find("debugger;").unwrap()).unwrap();
+                assert!(directives.contains("no-debugger", Span::sized(start, 8)));
+                let unused = directives.collect_unused_disable_comments();
+                assert_eq!(unused.len(), 1);
+                let RuleCommentType::Single(rules) = &unused[0].r#type else { panic!() };
+                assert_eq!(
+                    rules.iter().map(|rule| rule.rule_name.as_str()).collect::<Vec<_>>(),
+                    ["no-console", "no-alert"]
+                );
+            },
+        );
     }
 
     #[test]
@@ -1737,6 +1883,50 @@ mod tests {
                 assert_eq!(directives.collect_unused_disable_comments(), []);
             },
         );
+    }
+
+    #[test]
+    fn line_directives_respect_javascript_line_terminators() {
+        for newline in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            test_directives(
+                |prefix| {
+                    format!(
+                        "// {prefix}-disable-next-line no-debugger{newline}debugger;{newline}debugger;{newline}debugger; // {prefix}-disable-line no-debugger"
+                    )
+                },
+                |source, _, directives| {
+                    let mut statements = source
+                        .match_indices("debugger;")
+                        .map(|(start, _)| Span::sized(u32::try_from(start).unwrap(), 9));
+                    for expected in [true, false, true] {
+                        assert_eq!(
+                            directives.contains("no-debugger", statements.next().unwrap()),
+                            expected,
+                            "{source:?}"
+                        );
+                    }
+                    assert_eq!(directives.collect_unused_disable_comments(), []);
+                },
+            );
+            test_directives(
+                |prefix| {
+                    format!(
+                        "foo();{newline}// {prefix}-disable-next-line no-debugger{newline}{newline}debugger;"
+                    )
+                },
+                |source, _, directives| {
+                    let debugger =
+                        Span::sized(u32::try_from(source.rfind("debugger;").unwrap()).unwrap(), 9);
+                    assert!(!directives.contains("no-debugger", debugger));
+                    let unused = directives.collect_unused_disable_comments();
+                    assert_eq!(unused.len(), 1);
+                    assert_eq!(
+                        apply_delete(source, unused[0].fix_span),
+                        format!("foo();{newline}{newline}debugger;")
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -1913,6 +2103,68 @@ mod tests {
     }
 
     #[test]
+    fn partial_unused_fix_preserves_line_terminators() {
+        for newline in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            for comma in ["", ","] {
+                for (first, second) in [("no-alert", "no-debugger"), ("no-debugger", "no-alert")] {
+                    test_directives(
+                        |prefix| {
+                            format!(
+                                "function f() {{ return/* {prefix}-disable {first}{comma}{newline} {second} */42; }} debugger;"
+                            )
+                        },
+                        |source, _, directives| {
+                            let start = u32::try_from(source.rfind("debugger;").unwrap()).unwrap();
+                            assert!(directives.contains("no-debugger", Span::sized(start, 9)));
+                            let unused = directives.collect_unused_disable_comments();
+                            let RuleCommentType::Single(rules) = &unused[0].r#type else {
+                                panic!()
+                            };
+                            let fix = rules[0].create_fix(source, unused[0].span);
+                            assert_eq!(fix.content, newline);
+                            let messages = vec![Message::new(
+                                OxcDiagnostic::warn("Unused directive"),
+                                PossibleFixes::Single(fix),
+                            )];
+                            let result =
+                                Fixer::new(source, messages, Some(SourceType::default())).fix();
+                            assert!(!result.fixed_code.contains("no-alert"));
+                            assert!(result.fixed_code.contains("no-debugger"));
+                            assert!(result.fixed_code.contains(newline));
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_unused_fix_preserves_other_rules_and_descriptions() {
+        use cow_utils::CowUtils;
+
+        for (list, expected) in [
+            ("no-alert -typo no-debugger", "-typo no-debugger"),
+            ("no-alert */ no-debugger", "*/ no-debugger"),
+            ("no-debugger oxlint-disable no-alert", "no-debugger oxlint-disable"),
+            ("no-debugger no-alert - reason", "no-debugger - reason"),
+            ("no-debugger no-alert -- reason", "no-debugger -- reason"),
+        ] {
+            test_directives(
+                |prefix| format!("// {prefix}-disable-next-line {list}\ndebugger;"),
+                |source, _, directives| {
+                    let start = u32::try_from(source.rfind("debugger;").unwrap()).unwrap();
+                    assert!(directives.contains("no-debugger", Span::sized(start, 9)));
+                    let unused = directives.collect_unused_disable_comments();
+                    let RuleCommentType::Single(rules) = &unused[0].r#type else { panic!() };
+                    let rule = rules.iter().find(|rule| rule.rule_name == "no-alert").unwrap();
+                    let fix = rule.create_fix(source, unused[0].span);
+                    assert_eq!(apply_delete(source, fix.span), source.cow_replace(list, expected));
+                },
+            );
+        }
+    }
+
+    #[test]
     #[should_panic(
         expected = "A `RuleCommentRule` should have another rule in the same directive, because only one rule should be RuleCommentType::All"
     )]
@@ -1929,6 +2181,25 @@ mod tests {
             name_span: Span::sized(28, 10),
         }
         .create_fix(source_text, comment_span);
+    }
+
+    #[test]
+    fn plugin_point_diagnostics_at_directive_boundaries() {
+        for source in [
+            "debugger; // oxlint-disable-line local/rule",
+            "// oxlint-disable-next-line local/rule\ndebugger;\n",
+            "/* oxlint-disable local/rule */\ndebugger;",
+        ] {
+            let allocator = Allocator::default();
+            let semantic = process_source(&allocator, source);
+            let directives = DisableDirectivesBuilder::new().build(source, semantic.comments());
+            let start = u32::try_from(source.find("debugger;").unwrap()).unwrap();
+            for point in [start, start + 9] {
+                assert!(!directives.contains("other/rule", Span::empty(point)));
+                assert!(directives.contains("local/rule", Span::empty(point)), "{source}");
+            }
+            assert_eq!(directives.collect_unused_disable_comments(), []);
+        }
     }
 
     #[test]

@@ -1,153 +1,153 @@
-use std::arch::x86_64::*;
+use oxc_simd::{Avx2, Vec256, cpu_version};
 
-use crate::token::tk;
-
-use crate::pipeline::chunk::{load256, mm, veq};
-
-use super::{
-    luts::{MERGED_LUTS, WORD_LUTS},
-    punct1_luts::{PH_A, PH_B, PH_T0, PH_T1},
+use crate::{
+    options::LexOptions,
+    pipeline::{bitmap::Bitmaps, coalesce::VECTOR_BLOCKS},
+    token::tk,
 };
 
-pub(super) unsafe fn classify_avx2(
-    ts: bool,
-    src: *const u8,
-    n: usize,
-    word: *mut u64,
-    st: *mut u64,
-    kwinit: *mut u64,
-    opch: *mut u64,
-    digit: *mut u64,
-    dot: *mut u64,
-    misc: *mut u64,
-    kind: *mut u8,
-) {
-    // The merged LUT variants differ only in the keyword-initial bits; the
-    // selection happens once, outside the loop.
-    let mrg_lo = if ts { MERGED_LUTS.lo_ts } else { MERGED_LUTS.lo };
-    let mut cw: u64 = 0;
-    let mut cs: u64 = 0;
-    let mut i = 0usize;
-    let mut b = 0usize;
-    // Process ceil(n/64) blocks. When n is not a multiple of 64 the final
-    // block overreads up to 63 bytes into the caller-guaranteed zeroed PAD
-    // and is masked below - this replaces the byte-at-a-time scalar tail,
-    // which cost ~18 cyc per tail byte (up to ~1.1k cyc when n mod 64 is
-    // near 63) and dominated small-file lexing.
-    let nb_ceil = n.div_ceil(64);
-    let v_pha = _mm256_broadcastsi128_si256(_mm_loadu_si128(PH_A.as_ptr() as *const __m128i));
-    let v_phb = _mm256_broadcastsi128_si256(_mm_loadu_si128(PH_B.as_ptr() as *const __m128i));
-    let v_pht0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(PH_T0.as_ptr() as *const __m128i));
-    let v_pht1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(PH_T1.as_ptr() as *const __m128i));
-    let v_96 = _mm256_set1_epi8(tk!(Invalid) as i8);
-    let v_ws = _mm256_set1_epi8(tk!(Whitespace) as i8);
-    let v_ident = _mm256_set1_epi8(tk!(Ident) as i8);
-    let v_num = _mm256_set1_epi8(tk!(Number) as i8);
-    let v_mlo = _mm256_broadcastsi128_si256(_mm_loadu_si128(mrg_lo.as_ptr() as *const __m128i));
-    let v_mhi =
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(MERGED_LUTS.hi.as_ptr() as *const __m128i));
-    let v_wblo =
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(WORD_LUTS.lo.as_ptr() as *const __m128i));
-    let v_wbhi =
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(WORD_LUTS.hi.as_ptr() as *const __m128i));
-    let v_kwpl = _mm256_set1_epi8(0x03);
-    let v_oppl = _mm256_set1_epi8(0x3c);
-    let v_wdpl = _mm256_set1_epi8(0x3f);
-    let v_wspl = _mm256_set1_epi8(0xc0u8 as i8);
-    let v_dgpl = _mm256_set1_epi8(0x02);
-    let v_ones = _mm256_set1_epi8(0xffu8 as i8);
-    let v_zero = _mm256_setzero_si256();
-    let v_x0f = _mm256_set1_epi8(0x0f);
-    while b < nb_ceil {
-        let v0 = load256(src, i);
-        let v1 = load256(src, i + 32);
-        let hn0 = _mm256_and_si256(_mm256_srli_epi16::<4>(v0), v_x0f);
-        let hn1 = _mm256_and_si256(_mm256_srli_epi16::<4>(v1), v_x0f);
-        let tb0 =
-            _mm256_and_si256(_mm256_shuffle_epi8(v_wblo, v0), _mm256_shuffle_epi8(v_wbhi, hn0));
-        let tb1 =
-            _mm256_and_si256(_mm256_shuffle_epi8(v_wblo, v1), _mm256_shuffle_epi8(v_wbhi, hn1));
-        let nw0 = _mm256_cmpeq_epi8(_mm256_and_si256(tb0, v_wdpl), v_zero);
-        let nw1 = _mm256_cmpeq_epi8(_mm256_and_si256(tb1, v_wdpl), v_zero);
-        // Non-ASCII bytes count as identifier chars in `word` and are folded
-        // into `misc` so `misc_pre` can re-classify Unicode whitespace.
-        let na0 = _mm256_cmpgt_epi8(v_zero, v0);
-        let na1 = _mm256_cmpgt_epi8(v_zero, v1);
-        let w0 = _mm256_or_si256(_mm256_xor_si256(nw0, v_ones), na0);
-        let w1 = _mm256_or_si256(_mm256_xor_si256(nw1, v_ones), na1);
-        let nws0 = _mm256_cmpeq_epi8(_mm256_and_si256(tb0, v_wspl), v_zero);
-        let nws1 = _mm256_cmpeq_epi8(_mm256_and_si256(tb1, v_wspl), v_zero);
-        let d0 = _mm256_cmpgt_epi8(_mm256_and_si256(tb0, v_dgpl), v_zero);
-        let d1 = _mm256_cmpgt_epi8(_mm256_and_si256(tb1, v_dgpl), v_zero);
-        let wordm = (mm(w0) as u64) | ((mm(w1) as u64) << 32);
-        let wsm = ((!mm(nws0)) as u64) | (((!mm(nws1)) as u64) << 32);
-        *word.add(b) = wordm;
-        *digit.add(b) = (mm(d0) as u64) | ((mm(d1) as u64) << 32);
-        *misc.add(b) = (mm(_mm256_or_si256(_mm256_or_si256(veq(v0, b'#'), veq(v0, b'\\')), na0))
-            as u64)
-            | ((mm(_mm256_or_si256(_mm256_or_si256(veq(v1, b'#'), veq(v1, b'\\')), na1)) as u64)
-                << 32);
-        let t0 = _mm256_and_si256(_mm256_shuffle_epi8(v_mlo, v0), _mm256_shuffle_epi8(v_mhi, hn0));
-        let t1 = _mm256_and_si256(_mm256_shuffle_epi8(v_mlo, v1), _mm256_shuffle_epi8(v_mhi, hn1));
-        *dot.add(b) = (mm(t0) as u64) | ((mm(t1) as u64) << 32);
-        *kwinit.add(b) = (mm(_mm256_cmpgt_epi8(_mm256_and_si256(t0, v_kwpl), v_zero)) as u64)
-            | ((mm(_mm256_cmpgt_epi8(_mm256_and_si256(t1, v_kwpl), v_zero)) as u64) << 32);
-        *opch.add(b) = (mm(_mm256_cmpgt_epi8(_mm256_and_si256(t0, v_oppl), v_zero)) as u64)
-            | ((mm(_mm256_cmpgt_epi8(_mm256_and_si256(t1, v_oppl), v_zero)) as u64) << 32);
-        let wprev = (wordm << 1) | cw;
-        let sprev = (wsm << 1) | cs;
-        cw = wordm >> 63;
-        cs = wsm >> 63;
-        *st.add(b) = (wsm & !sprev) | (wordm & !wprev) | (!wsm & !wordm);
-        let mut k0 = vpunct1(v0, hn0, v_pha, v_phb, v_pht0, v_pht1, v_96);
-        k0 = _mm256_blendv_epi8(v_ws, k0, nws0);
-        k0 = _mm256_blendv_epi8(k0, v_ident, w0);
-        k0 = _mm256_blendv_epi8(k0, v_num, d0);
-        let mut k1 = vpunct1(v1, hn1, v_pha, v_phb, v_pht0, v_pht1, v_96);
-        k1 = _mm256_blendv_epi8(v_ws, k1, nws1);
-        k1 = _mm256_blendv_epi8(k1, v_ident, w1);
-        k1 = _mm256_blendv_epi8(k1, v_num, d1);
-        _mm256_storeu_si256(kind.add(b * 64) as *mut __m256i, k0);
-        _mm256_storeu_si256(kind.add(b * 64 + 32) as *mut __m256i, k1);
-        i += 64;
-        b += 1;
-    }
-    // Mask the overread positions [n, ceil) out of the last block's bitmaps.
-    // Zero PAD bytes classify as `st`=1 (non-word, non-ws => token start),
-    // which would otherwise mint spurious tokens past `n` in `compress`; the
-    // other six bitmaps are already 0 for a zero byte, but masking all seven
-    // makes the last word bit-identical to the old scalar tail's output (real
-    // bits [0, rem), zeros above) regardless of LUT contents. `kind` past `n`
-    // is never read - `compress` only visits masked `st` starts - so it needs
-    // no fixup.
-    let rem = n & 63;
-    if rem != 0 {
-        let last = nb_ceil - 1;
-        let m = (1u64 << rem) - 1;
-        *word.add(last) &= m;
-        *st.add(last) &= m;
-        *kwinit.add(last) &= m;
-        *opch.add(last) &= m;
-        *digit.add(last) &= m;
-        *dot.add(last) &= m;
-        *misc.add(last) &= m;
-    }
+use super::{
+    luts::{CHAR_TABLES, ROW_KINDS, WORD_TABLES},
+    mask_tail,
+};
+
+/// The number of blocks whose masks are collected before their bitmaps are worked out.
+const GROUP_BLOCKS: usize = 64;
+
+/// For each fact that [`classify_half`] finds out about a byte, a mask per block of a group.
+pub(in crate::pipeline) type FactMasks = [[[u8; 8]; GROUP_BLOCKS]; 5];
+
+struct Luts {
+    /// These 2 are flipped, see `word_bits`.
+    word_lo: Vec256<Avx2>,
+    word_hi: Vec256<Avx2>,
+    char_lo: Vec256<Avx2>,
+    char_hi: Vec256<Avx2>,
+    row_kinds: Vec256<Avx2>,
 }
 
+#[cpu_version(Avx2)]
+#[inline(never)]
+pub(super) fn classify_avx2(
+    options: &LexOptions,
+    src: &[[u8; 64]],
+    n: usize,
+    bitmaps: &Bitmaps,
+    kinds: &mut [[u8; 64]],
+    facts: &mut FactMasks,
+    cpu: Avx2,
+) {
+    let char_tables = &CHAR_TABLES[usize::from(options.ts)][usize::from(options.jsx)];
+    let luts = Luts {
+        word_lo: !Vec256::splat_v128(WORD_TABLES.lo.read(cpu)),
+        word_hi: !Vec256::splat_v128(WORD_TABLES.hi.read(cpu)),
+        char_lo: Vec256::splat_v128(char_tables.lo.read(cpu)),
+        char_hi: Vec256::splat_v128(char_tables.hi.read(cpu)),
+        row_kinds: Vec256::splat_v128(ROW_KINDS.read(cpu)),
+    };
+
+    let blocks = n.div_ceil(64);
+    let src = &src[..blocks];
+    let kinds = &mut kinds[..blocks];
+    // The source starts with a token.
+    let mut carry = (0, 0);
+    for (group, (src, kinds)) in
+        src.chunks(GROUP_BLOCKS).zip(kinds.chunks_mut(GROUP_BLOCKS)).enumerate()
+    {
+        for b in 0..src.len() {
+            let (src, _) = src[b].as_chunks::<32>();
+            let (kinds, _) = kinds[b].as_chunks_mut::<32>();
+            for half in 0..2 {
+                let masks = classify_half(&src[half], &mut kinds[half], &luts, cpu);
+                for (fact, mask) in facts.iter_mut().zip(masks) {
+                    let (halves, _) = fact[b].as_chunks_mut::<4>();
+                    halves[half] = mask.movemask().to_le_bytes();
+                }
+            }
+        }
+        let count = src.len().next_multiple_of(VECTOR_BLOCKS);
+        write_bitmaps(facts, group * GROUP_BLOCKS, count, &mut carry, bitmaps, cpu);
+    }
+    mask_tail(bitmaps, n, cpu);
+}
+
+/// Write the kinds of 32 bytes. Returns a vector per fact, in the top bit of each byte.
+#[cpu_version(Avx2)]
 #[inline(always)]
-unsafe fn vpunct1(
-    v: __m256i,
-    hn: __m256i,
-    pa: __m256i,
-    pb: __m256i,
-    pt0: __m256i,
-    pt1: __m256i,
-    v96: __m256i,
-) -> __m256i {
-    let h = _mm256_xor_si256(_mm256_shuffle_epi8(pa, v), _mm256_shuffle_epi8(pb, hn));
-    let o0 = _mm256_shuffle_epi8(pt0, h);
-    let o1 = _mm256_shuffle_epi8(pt1, h);
-    let ord = _mm256_blendv_epi8(o0, o1, _mm256_slli_epi16::<3>(h));
-    let ctl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20), v);
-    _mm256_blendv_epi8(ord, v96, ctl)
+fn classify_half(
+    src: &[u8; 32],
+    kinds: &mut [u8; 32],
+    luts: &Luts,
+    cpu: Avx2,
+) -> [Vec256<Avx2>; 5] {
+    let v = Vec256::read_unaligned(src, cpu);
+    let row = v.shr_u16::<3>() & 0x0f;
+    let not_word = luts.word_lo.shuffle_u8s(v) | luts.word_hi.shuffle_u8s(row);
+    let chars = luts.char_lo.shuffle_u8s(v) & luts.char_hi.shuffle_u8s(row);
+    let outside = not_word.eq_u8(0xFF);
+    // Only the start of a token needs its kind. A punctuator is its own kind.
+    let row_kind = luts.row_kinds.shuffle_u8s(row);
+    let word_kind = row_kind.blend(tk!(Ident), v);
+    let kind = word_kind.blend(v.max_u8(row_kind), outside);
+    kind.blend(tk!(Whitespace), chars).write_unaligned(kinds);
+    [
+        outside,
+        // Whitespace and non-ASCII bytes.
+        chars | v,
+        // Whitespace, or one of the bits 2-6, which carry into the top bit.
+        chars.add_u8(0x80 - (1 << 2)),
+        chars.shl_u16::<6>(),
+        // Clear for a digit and for the lowest bit.
+        not_word & !chars.shl_u16::<7>(),
+    ]
+}
+
+/// Work out count blocks of the bitmaps, a multiple of 4. LLVM vectorizes this loop of its own.
+#[cpu_version(Avx2)]
+#[inline(always)]
+fn write_bitmaps(
+    facts: &FactMasks,
+    first: usize,
+    count: usize,
+    carry: &mut (u64, u64),
+    out: &Bitmaps,
+    _cpu: Avx2,
+) {
+    let [outside, space_or_non_ascii, space_or_key, quote_or_dot, not_digit_or_hash] =
+        facts.each_ref().map(|masks| &masks[..count]);
+    let token_start = out.token_start.blocks(first, count);
+    let words = out.word.blocks(first, count);
+    let keyword_initial = out.keyword_initial.blocks(first, count);
+    let op_char = out.op_char.blocks(first, count);
+    let digit_dot = out.digit_dot.blocks(first, count);
+    let misc = out.misc.blocks(first, count);
+    let opener = out.opener.blocks(first, count);
+    let (mut word_before, mut ws_before) = *carry;
+    for i in 0..count {
+        let outside = u64::from_le_bytes(outside[i]);
+        let space_or_non_ascii = u64::from_le_bytes(space_or_non_ascii[i]);
+        let space_or_key = u64::from_le_bytes(space_or_key[i]);
+        let quote_or_dot = u64::from_le_bytes(quote_or_dot[i]);
+        let digit_or_hash = !u64::from_le_bytes(not_digit_or_hash[i]);
+
+        let ws = space_or_non_ascii & space_or_key;
+        let word = !(outside | ws);
+        // Operator chars and whitespace, then all else that isn't in a word.
+        let op_or_ws = outside & space_or_key;
+        let other = outside & !space_or_key;
+        let op = op_or_ws & !space_or_non_ascii;
+        let ascii_word = !(outside | space_or_non_ascii);
+        words[i].set(word);
+        op_char[i].set(op);
+        keyword_initial[i].set(ascii_word & space_or_key);
+        digit_dot[i].set((ascii_word & digit_or_hash) | (op & quote_or_dot));
+        opener[i].set((other & quote_or_dot) | (op_or_ws & digit_or_hash));
+        misc[i].set((space_or_non_ascii & !op_or_ws) | (other & digit_or_hash));
+
+        let same =
+            (ws & ((ws << 1) | (ws_before >> 63))) | (word & ((word << 1) | (word_before >> 63)));
+        token_start[i].set(!same);
+        (word_before, ws_before) = (word, ws);
+    }
+    *carry = (word_before, ws_before);
 }

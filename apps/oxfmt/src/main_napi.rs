@@ -3,16 +3,15 @@ use std::sync::Arc;
 
 use napi_derive::napi;
 
-use oxc_napi::OxcError;
+use oxc_napi::{NapiSource, OxcError};
 use serde_json::Value;
 
 use crate::{
-    api::{format_api, text_to_doc_api},
+    api::{format_api, mdx_imports_api},
     cli::{MigrateSource, Mode, StdinRunner, WalkRunner, format_command, init_rayon},
     core::{
-        ExternalServices, JsFormatEmbeddedCb, JsFormatEmbeddedDocCb, JsFormatFileCb,
-        JsInitExternalServicesCb, JsLoadJsConfigCb, JsSortTailwindClassesCb,
-        create_js_config_loader, utils,
+        ExternalServices, JsFormatEmbeddedDocCb, JsFormatFileCb, JsInitExternalServicesCb,
+        JsLoadJsConfigCb, JsSortTailwindClassesCb, create_js_config_loader, utils,
     },
     lsp::run_lsp,
 };
@@ -25,7 +24,7 @@ use crate::{
 /// 2. `load_js_config_cb`: Callback to load JS/TS config files
 /// 3. `init_external_services_cb`: Callback to initialize external services (JS worker pool)
 /// 4. `format_file_cb`: Callback to format files
-/// 5. `format_embedded_cb`: Callback to format embedded code in templates
+/// 5. `format_embedded_doc_cb`: Callback to format embedded code in templates as a Prettier Doc
 /// 6. `sort_tailwindcss_classes_cb`: Callback to sort Tailwind classes
 ///
 /// Returns a tuple of `[mode, exitCode]`:
@@ -44,11 +43,9 @@ pub async fn run_cli(
     )]
     format_file_cb: JsFormatFileCb,
     #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
-    format_embedded_cb: JsFormatEmbeddedCb,
-    #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
     format_embedded_doc_cb: JsFormatEmbeddedDocCb,
     #[napi(
-        ts_arg_type = "(options: Record<string, any>, classes: string[]) => Promise<string[] | null>"
+        ts_arg_type = "(options: Record<string, any>, classes: string[]) => Promise<string[] | string>"
     )]
     sort_tailwindcss_classes_cb: JsSortTailwindClassesCb,
 ) -> (String, Option<u8>) {
@@ -83,13 +80,9 @@ pub async fn run_cli(
 
     // Otherwise, handle modes that require Rust side processing
 
-    let external_services = ExternalServices::new(
-        format_file_cb,
-        format_embedded_cb,
-        format_embedded_doc_cb,
-        sort_tailwindcss_classes_cb,
-    )
-    .with_init_cb(init_external_services_cb);
+    let external_services =
+        ExternalServices::new(format_file_cb, format_embedded_doc_cb, sort_tailwindcss_classes_cb)
+            .with_init_cb(init_external_services_cb);
     let _cleanup = external_services.cleanup_guard();
     let js_config_loader = create_js_config_loader(load_js_config_cb);
 
@@ -110,10 +103,14 @@ pub async fn run_cli(
         Mode::Cli(_) => {
             init_rayon(command.runtime_options.threads);
 
-            let result = WalkRunner::new(command)
-                .with_external_services(Some(external_services.clone()))
-                .with_js_config_loader(Arc::clone(&js_config_loader))
-                .run();
+            // `run()` blocks until all files are formatted, so release this Tokio worker's core:
+            // with a single worker (e.g. 1 vCPU), nothing else spawned onto this runtime would run.
+            let result = tokio::task::block_in_place(|| {
+                WalkRunner::new(command)
+                    .with_external_services(Some(external_services.clone()))
+                    .with_js_config_loader(Arc::clone(&js_config_loader))
+                    .run()
+            });
 
             ("cli".to_string(), Some(result.exit_code()))
         }
@@ -142,18 +139,16 @@ pub struct FormatResult {
 #[napi]
 pub async fn format(
     filename: String,
-    source_text: String,
+    #[napi(ts_arg_type = "string")] source_text: NapiSource,
     options: Option<Value>,
     #[napi(
         ts_arg_type = "(options: Record<string, any>, code: string) => Promise<{ ok: true; code: string; } | { ok: false; error: string }>"
     )]
     format_file_cb: JsFormatFileCb,
     #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
-    format_embedded_cb: JsFormatEmbeddedCb,
-    #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
     format_embedded_doc_cb: JsFormatEmbeddedDocCb,
     #[napi(
-        ts_arg_type = "(options: Record<string, any>, classes: string[]) => Promise<string[] | null>"
+        ts_arg_type = "(options: Record<string, any>, classes: string[]) => Promise<string[] | string>"
     )]
     sort_tailwind_classes_cb: JsSortTailwindClassesCb,
 ) -> FormatResult {
@@ -162,7 +157,6 @@ pub async fn format(
         source_text,
         options,
         format_file_cb,
-        format_embedded_cb,
         format_embedded_doc_cb,
         sort_tailwind_classes_cb,
     );
@@ -170,43 +164,18 @@ pub async fn format(
     FormatResult { code, errors }
 }
 
-// ---
-
-/// NAPI based `textToDoc` API entry point for `prettier-plugin-oxfmt`.
+// JHPATCH: Sort the imports of JS in MDX, called from `prettier-plugin-mdx` (sortImports in MDX)
+/// Sort the imports of a JS / TS part of an MDX file.
 ///
-/// This API is specialized for JS/TS snippets embedded in non-JS files.
-/// Unlike `format()`, it is called only for js-in-xxx `textToDoc()` flow.
+/// Returns `null` when Prettier should format the part as written.
 #[expect(clippy::allow_attributes)]
-#[allow(clippy::trailing_empty_array, clippy::unused_async)] // https://github.com/napi-rs/napi-rs/issues/2758
+#[allow(clippy::needless_pass_by_value)] // napi arguments are owned
 #[napi]
-pub async fn js_text_to_doc(
-    source_ext: String,
+pub fn sort_mdx_imports(
     source_text: String,
-    oxfmt_plugin_options_json: String,
-    parent_context: String,
-    #[napi(
-        ts_arg_type = "(options: Record<string, any>, code: string) => Promise<{ ok: true; code: string; } | { ok: false; error: string }>"
-    )]
-    format_file_cb: JsFormatFileCb,
-    #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
-    format_embedded_cb: JsFormatEmbeddedCb,
-    #[napi(ts_arg_type = "(options: Record<string, any>, code: string) => Promise<string | null>")]
-    format_embedded_doc_cb: JsFormatEmbeddedDocCb,
-    #[napi(
-        ts_arg_type = "(options: Record<string, any>, classes: string[]) => Promise<string[] | null>"
-    )]
-    sort_tailwind_classes_cb: JsSortTailwindClassesCb,
+    #[napi(ts_arg_type = "'jsx' | 'ts' | 'tsx'")] source_ext: String,
+    is_esm: bool,
+    config_json: String,
 ) -> Option<String> {
-    utils::init_tracing();
-
-    text_to_doc_api::run(
-        &source_ext,
-        &source_text,
-        &oxfmt_plugin_options_json,
-        &parent_context,
-        format_file_cb,
-        format_embedded_cb,
-        format_embedded_doc_cb,
-        sort_tailwind_classes_cb,
-    )
+    mdx_imports_api::run(&source_text, &source_ext, is_esm, &config_json)
 }

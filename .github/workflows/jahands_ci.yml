@@ -57,6 +57,8 @@ jobs:
           node --run lint
         background: true
       - run: cargo lint
+      # The pure Rust oxfmt build, which `--all-features` never compiles
+      - run: cargo check -p oxfmt --no-default-features --locked
       - wait: javascript-lint
 
   format:
@@ -111,12 +113,12 @@ jobs:
               cache-key: jahands-napi-oxfmt
           - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
             with:
-              path: ./apps/oxfmt/conformance/fixtures/externals
-              key: oxfmt-conformance-fixtures-${{ hashFiles('apps/oxfmt/conformance/download-fixtures.js', 'apps/oxfmt/package.json') }}
+              path: ./apps/oxfmt/conformance/externals
+              key: oxfmt-conformance-externals-${{ hashFiles('apps/oxfmt/conformance/download-externals.ts', 'apps/oxfmt/package.json') }}
       - name: Build tests
         run: pnpm --filter "./apps/oxfmt" build-test
-      - name: Download conformance fixtures
-        run: pnpm --filter "./apps/oxfmt" download-fixtures
+      - name: Download conformance externals
+        run: pnpm --filter "./apps/oxfmt" download-externals
       - parallel:
           - name: Run tests
             run: pnpm --filter "./apps/oxfmt" test

@@ -9,3 +9,8 @@ deps = [
 
 name = "x"
 ```
+
+```toml
+name = "x"
+long-name = "y"
+```

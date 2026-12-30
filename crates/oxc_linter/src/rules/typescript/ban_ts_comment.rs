@@ -1,10 +1,11 @@
 use cow_utils::CowUtils;
 use lazy_regex::Regex;
-use oxc_diagnostics::OxcDiagnostic;
-use oxc_macros::declare_oxc_lint;
-use oxc_span::Span;
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+use oxc_diagnostics::OxcDiagnostic;
+use oxc_macros::declare_oxc_lint;
+use oxc_span::{GetSpan, Span};
 
 use crate::{
     context::{ContextHost, LintContext},
@@ -190,10 +191,11 @@ declare_oxc_lint!(
     typescript,
     pedantic,
     recommended,
-    conditional_fix,
+    conditional_suggestion,
     config = BanTsCommentConfig,
     version = "0.0.8",
-    short_description = "This rule lets you set which directive comments you want to allow in your codebase.",
+    short_description =
+        "This rule lets you set which directive comments you want to allow in your codebase.",
 );
 
 impl Rule for BanTsComment {
@@ -202,18 +204,29 @@ impl Rule for BanTsComment {
     }
 
     fn run_once(&self, ctx: &LintContext) {
+        let program = ctx.nodes().program();
+        let first_statement_start = program
+            .directives
+            .first()
+            .map(|directive| directive.span.start)
+            .or_else(|| program.body.first().map(|stmt| stmt.span().start));
+
         let comments = ctx.comments();
         for comm in comments {
             let raw = ctx.source_range(comm.content_span());
-            if let Some(captures) = find_ts_comment_directive(raw, comm.is_line()) {
-                // safe to unwrap, if capture success, it can always capture one of the four directives
-                let (directive, description) = (captures.0, captures.1);
-                if comm.is_block() && (directive == "check" || directive == "nocheck") {
+            if let Some((directive, description)) = find_ts_comment_directive(raw, comm.is_line()) {
+                let is_file_directive =
+                    matches!(directive, TsCommentDirective::Check | TsCommentDirective::NoCheck);
+                if comm.is_block() && is_file_directive {
                     continue;
                 }
 
-                if raw.trim_start().starts_with('/')
-                    && (directive == "check" || directive == "nocheck")
+                if raw.trim_start().starts_with('/') && is_file_directive {
+                    continue;
+                }
+
+                if directive == TsCommentDirective::NoCheck
+                    && first_statement_start.is_some_and(|start| start <= comm.span.start)
                 {
                     continue;
                 }
@@ -221,8 +234,8 @@ impl Rule for BanTsComment {
                 match self.option(directive) {
                     DirectiveConfig::Boolean(on) => {
                         if *on {
-                            if directive == "ignore" {
-                                ctx.diagnostic_with_fix(
+                            if directive == TsCommentDirective::Ignore {
+                                ctx.diagnostic_with_suggestion(
                                     ignore_instead_of_expect_error(comm.content_span()),
                                     |fixer| {
                                         fixer.replace(
@@ -233,7 +246,7 @@ impl Rule for BanTsComment {
                                     },
                                 );
                             } else {
-                                ctx.diagnostic(comment(directive, comm.content_span()));
+                                ctx.diagnostic(comment(directive.as_str(), comm.content_span()));
                             }
                         }
                     }
@@ -241,7 +254,7 @@ impl Rule for BanTsComment {
                         let description_len = description.trim().len();
                         if (description_len as u64) < self.minimum_description_length {
                             ctx.diagnostic(comment_requires_description(
-                                directive,
+                                directive.as_str(),
                                 self.minimum_description_length,
                                 comm.content_span(),
                             ));
@@ -251,7 +264,7 @@ impl Rule for BanTsComment {
                             && !re.is_match(description)
                         {
                             ctx.diagnostic(comment_description_not_match_pattern(
-                                directive,
+                                directive.as_str(),
                                 re.as_str(),
                                 comm.content_span(),
                             ));
@@ -267,26 +280,48 @@ impl Rule for BanTsComment {
     }
 }
 
-impl BanTsComment {
-    /// get the option for a given directive, caller should guarantee
-    /// the directive should be one of the ignore/check/nocheck/expect-error
-    fn option(&self, directive: &str) -> &DirectiveConfig {
-        match directive {
-            "ignore" => &self.ts_ignore,
-            "check" => &self.ts_check,
-            "nocheck" => &self.ts_nocheck,
-            "expect-error" => &self.ts_expect_error,
-            _ => {
-                unreachable!(
-                    "Expected one of ignore/check/nocheck/expect-error, got {}.",
-                    directive,
-                );
-            }
+/// A recognized TypeScript comment directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TsCommentDirective {
+    /// An `@ts-ignore` directive.
+    Ignore,
+    /// An `@ts-check` directive.
+    Check,
+    /// An `@ts-nocheck` directive.
+    NoCheck,
+    /// An `@ts-expect-error` directive.
+    ExpectError,
+}
+
+impl TsCommentDirective {
+    /// Returns the directive name without the `@ts-` prefix.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Check => "check",
+            Self::NoCheck => "nocheck",
+            Self::ExpectError => "expect-error",
         }
     }
 }
 
-pub fn find_ts_comment_directive(raw: &str, single_line: bool) -> Option<(&str, &str)> {
+impl BanTsComment {
+    /// Returns the configured behavior for a directive.
+    fn option(&self, directive: TsCommentDirective) -> &DirectiveConfig {
+        match directive {
+            TsCommentDirective::Ignore => &self.ts_ignore,
+            TsCommentDirective::Check => &self.ts_check,
+            TsCommentDirective::NoCheck => &self.ts_nocheck,
+            TsCommentDirective::ExpectError => &self.ts_expect_error,
+        }
+    }
+}
+
+/// Finds a TypeScript directive and its following description.
+pub fn find_ts_comment_directive(
+    raw: &str,
+    single_line: bool,
+) -> Option<(TsCommentDirective, &str)> {
     let prefix = "@ts-";
 
     if !raw.contains(prefix) {
@@ -306,18 +341,17 @@ pub fn find_ts_comment_directive(raw: &str, single_line: bool) -> Option<(&str, 
     }
 
     let start = index + prefix.len();
-    for directive in ["expect-error", "ignore", "nocheck", "check"] {
-        if line.get(start..start + directive.len()) == Some(directive) {
+    for directive in [
+        TsCommentDirective::ExpectError,
+        TsCommentDirective::Ignore,
+        TsCommentDirective::NoCheck,
+        TsCommentDirective::Check,
+    ] {
+        let name = directive.as_str();
+        if line.get(start..start + name.len()) == Some(name) {
             let start = multi_len + index + prefix.len();
-            let end = start + directive.len();
-            let (directive, description) = (&raw[start..end], &raw[end..]);
-
-            debug_assert!(
-                matches!(directive, "expect-error" | "ignore" | "nocheck" | "check"),
-                "Expected one of ignore/check/nocheck/expect-error, got {directive}",
-            );
-
-            return Some((directive, description));
+            let end = start + name.len();
+            return Some((directive, &raw[end..]));
         }
     }
     None
@@ -325,8 +359,8 @@ pub fn find_ts_comment_directive(raw: &str, single_line: bool) -> Option<(&str, 
 
 #[test]
 fn test() {
-    use crate::tester::Tester;
-    // A total of 51 test cases passed successfully.
+    use crate::{fixer::FixKind, tester::Tester};
+
     let pass = vec![
         // ts-expect-error
         ("// just a comment containing @ts-expect-error somewhere", None),
@@ -684,9 +718,27 @@ fn test() {
                 },
             ])),
         ),
+        ("export const a = 1;\n// @ts-nocheck\nexport const b = 2;", None),
+        ("export const a = 1; // @ts-nocheck", None),
+        (
+            r#"
+"use strict";
+// @ts-nocheck
+export const a = 1;
+"#,
+            None,
+        ),
+        (
+            r"
+if (false) {
+    // @ts-nocheck: Unreachable code error
+    console.log('hello');
+}
+            ",
+            None,
+        ),
     ];
 
-    // A total of 57 test cases failed.
     let fail = vec![
         // ts-expect-error
         ("// @ts-expect-error", Some(serde_json::json!([{ "ts-expect-error": true }]))),
@@ -935,15 +987,6 @@ if (false) {
         ("// @ts-nocheck", Some(serde_json::json!([{ "ts-nocheck": true}]))),
         ("// @ts-nocheck", None),
         ("// @ts-nocheck: Suppress next line", None),
-        (
-            r"
-if (false) {
-    // @ts-nocheck: Unreachable code error
-    console.log('hello');
-}
-            ",
-            None,
-        ),
         ("// @ts-nocheck", Some(serde_json::json!([{ "ts-nocheck": "allow-with-description" }]))),
         (
             "// @ts-nocheck: TS1234 because xyz",
@@ -1029,6 +1072,13 @@ if (false) {
         ("// @ts-ignore: TS1234", r"// @ts-expect-error: TS1234"),
         ("// @ts-ignore    : TS1234 because xyz", r"// @ts-expect-error    : TS1234 because xyz"),
     ];
+
+    let mut fix = fix
+        .into_iter()
+        .map(|(source, expected)| (source, expected, None, FixKind::Suggestion))
+        .collect::<Vec<_>>();
+    let ts_ignore = "// @ts-ignore\nconst n: number = 1;\n";
+    fix.push((ts_ignore, ts_ignore, None, FixKind::SafeFix));
 
     Tester::new(BanTsComment::NAME, BanTsComment::PLUGIN, pass, fail)
         .expect_fix(fix)

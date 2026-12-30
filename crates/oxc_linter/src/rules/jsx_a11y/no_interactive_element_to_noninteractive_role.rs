@@ -2,7 +2,10 @@ use rustc_hash::FxHashMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use oxc_ast::{AstKind, ast::JSXAttributeValue};
+use oxc_ast::{
+    AstKind,
+    ast::{JSXAttributeItem, JSXAttributeValue},
+};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_macros::declare_oxc_lint;
 use oxc_span::Span;
@@ -78,7 +81,8 @@ declare_oxc_lint!(
     recommended,
     config = NoInteractiveElementToNoninteractiveRoleConfig,
     version = "1.65.0",
-    short_description = "Disallow using a non-interactive WAI-ARIA role on an interactive HTML element.",
+    short_description =
+        "Disallow using a non-interactive WAI-ARIA role on an interactive HTML element.",
 );
 
 impl Rule for NoInteractiveElementToNoninteractiveRole {
@@ -109,7 +113,7 @@ impl Rule for NoInteractiveElementToNoninteractiveRole {
             return;
         };
 
-        let oxc_ast::ast::JSXAttributeItem::Attribute(role_attr) = role_attr_item else {
+        let JSXAttributeItem::Attribute(role_attr) = role_attr_item else {
             return;
         };
 
@@ -417,6 +421,9 @@ fn test() {
 
     let fail = vec![
         (r#"<a href="http://x.y.z" role="img" />"#, None, None),
+        (r#"<a href="http://x.y.z" role="separator" />"#, None, None),
+        (r#"<button role="separator" />"#, None, None),
+        (r#"<input role="separator" />"#, None, None),
         (r#"<a href="http://x.y.z" tabIndex="0" role="img" />"#, None, None),
         (r#"<input role="img" />"#, None, None),
         (r#"<input type="img" role="img" />"#, None, None),

@@ -82,7 +82,6 @@ pub struct JSXOpeningElement<'a> {
     /// The possibly-namespaced tag name, e.g. `Foo` in `<Foo />`.
     pub name: JSXElementName<'a>,
     /// Type parameters for generic JSX elements.
-    #[ts]
     pub type_arguments: Option<Box<'a, TSTypeParameterInstantiation<'a>>>,
     /// List of JSX attributes. In React-like applications, these become props.
     pub attributes: Vec<'a, JSXAttributeItem<'a>>,
@@ -449,9 +448,11 @@ pub enum JSXAttributeName<'a> {
 pub enum JSXAttributeValue<'a> {
     /// `<Component foo="bar" />`
     ///
-    /// JSX strings have no escape sequences, and the parser keeps the source characters
-    /// without decoding character references, so a parsed value is always UTF-8.
-    /// Only a value built by other means can contain a lone surrogate.
+    /// JSX strings have no escape sequences, but a character reference such as `&#xD800;` can
+    /// decode to a lone surrogate.
+    /// The parser keeps the source characters without decoding character references, so a parsed
+    /// value is UTF-8.
+    /// The JSX transform decodes them, so the value it produces can contain a lone surrogate.
     StringLiteral(Box<'a, StringLiteral<'a>>) = 0,
     /// `<Component foo={someExpr} />`
     ExpressionContainer(Box<'a, JSXExpressionContainer<'a>>) = 1,

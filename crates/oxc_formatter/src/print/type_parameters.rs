@@ -4,7 +4,7 @@ use oxc_formatter_core::{Format, GroupId};
 use oxc_span::{FileExtension, GetSpan};
 
 use crate::{
-    ast_nodes::{AstNode, AstNodes},
+    ast_nodes::{AstNode, AstNodeKind, AstNodes},
     format_args,
     formatter::{
         JsFormatContext, JsFormatter,
@@ -14,14 +14,17 @@ use crate::{
     options::{FormatTrailingCommas, TrailingSeparator},
     utils::{
         call_expression::is_test_call_expression,
-        typescript::{is_object_like_type, is_simple_type, should_hug_type},
+        statement_body::{
+            has_line_ending_comment_before_type, write_behind_operator, write_fluid_right,
+        },
+        typescript::{is_object_like_type, is_simple_type},
     },
     write,
 };
 
-use super::FormatWrite;
+use super::{FormatWrite, should_hug_type};
 
-impl<'a> FormatWrite<'a> for AstNode<'a, TSTypeParameter<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, TSTypeParameter<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         if self.r#const() {
             write!(f, ["const", space()]);
@@ -35,39 +38,36 @@ impl<'a> FormatWrite<'a> for AstNode<'a, TSTypeParameter<'a>> {
         write!(f, self.name());
 
         if let Some(constraint) = &self.constraint() {
-            let group_id = f.group_id("constraint");
-
-            write!(
-                f,
-                [
-                    space(),
-                    "extends",
-                    group(&indent(&format_args!(
-                        line_suffix_boundary(),
-                        soft_line_break_or_space()
-                    )))
-                    .with_group_id(Some(group_id)),
-                    indent_if_group_breaks(&constraint, group_id)
-                ]
-            );
+            write!(f, [space(), "extends"]);
+            if has_line_ending_comment_before_type(constraint, f) {
+                write_behind_operator(constraint, true, f);
+            } else {
+                let group_id = f.group_id("constraint");
+                write!(
+                    f,
+                    [
+                        group(&indent(&format_args!(
+                            line_suffix_boundary(),
+                            soft_line_break_or_space()
+                        )))
+                        .with_group_id(Some(group_id)),
+                        indent_if_group_breaks(&constraint, group_id)
+                    ]
+                );
+            }
         }
         if let Some(default) = &self.default() {
-            let group_id = f.group_id("default");
-            write!(
-                f,
-                [
-                    space(),
-                    "=",
-                    group(&indent(&soft_line_break_or_space())).with_group_id(Some(group_id)),
-                    line_suffix_boundary(),
-                    indent_if_group_breaks(&default, group_id)
-                ]
-            );
+            write!(f, [space(), "="]);
+            if has_line_ending_comment_before_type(default, f) {
+                write_behind_operator(default, true, f);
+            } else {
+                write_fluid_right(default, "default", f);
+            }
         }
     }
 }
 
-impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, TSTypeParameter<'a>>> {
+impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'_, 'a, ArenaVec<'a, TSTypeParameter<'a>>> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
         // A lone type parameter on an arrow function may need a mandatory trailing comma;
         let trailing_separator = if should_force_trailing_comma_for_arrow_function(self, f) {
@@ -91,11 +91,12 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, TSTypePara
 /// - `.mts`/`.cts` reserve the constraint-less form at the grammar level (TS7060)
 ///
 /// Prettier's `shouldForceTrailingComma` instead sniffs the file path
-/// and keeps the comma in every non-`.ts` host, including plain-TS embedded scripts (e.g. ts-in-vue).
+/// and keeps the comma in every non-`.ts` host file, plain-TS code embedded in it included
+/// (`apps/oxfmt/DIVERGENCES.md#ts-in-vue-generic-trailing-comma`).
 /// This is a deliberate divergence: removal is keyed on the grammar the source is consumed as,
 /// not on the host file's path, so plain-TS sources behave identically wherever they live.
 fn should_force_trailing_comma_for_arrow_function(
-    params: &AstNode<'_, ArenaVec<'_, TSTypeParameter<'_>>>,
+    params: &AstNode<'_, '_, ArenaVec<'_, TSTypeParameter<'_>>>,
     f: &JsFormatter<'_, '_>,
 ) -> bool {
     if params.len() != 1 {
@@ -125,13 +126,13 @@ pub struct FormatTSTypeParametersOptions {
 }
 
 pub struct FormatTSTypeParameters<'a, 'b> {
-    decl: &'b AstNode<'a, TSTypeParameterDeclaration<'a>>,
+    decl: &'b AstNode<'b, 'a, TSTypeParameterDeclaration<'a>>,
     options: FormatTSTypeParametersOptions,
 }
 
 impl<'a, 'b> FormatTSTypeParameters<'a, 'b> {
     pub fn new(
-        decl: &'b AstNode<'a, TSTypeParameterDeclaration<'a>>,
+        decl: &'b AstNode<'b, 'a, TSTypeParameterDeclaration<'a>>,
         options: FormatTSTypeParametersOptions,
     ) -> Self {
         Self { decl, options }
@@ -149,7 +150,7 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatTSTypeParameters<'a, '_> {
                 [group(&format_args!("<", format_with(|f| {
                     if matches!(self.decl.grand_parent(), AstNodes::CallExpression(call) if is_test_call_expression(call, f.comments()))
                     {
-                        f.join_nodes_with_space().entries_with_trailing_separator(params, ",", TrailingSeparator::Omit);
+                        f.join_nodes_with_space().entries_with_trailing_separator(&params, ",", TrailingSeparator::Omit);
                     } else {
                         soft_block_indent(&params).fmt(f);
                     }
@@ -162,7 +163,7 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatTSTypeParameters<'a, '_> {
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, TSTypeParameterInstantiation<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, TSTypeParameterInstantiation<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         let params = self.params();
 
@@ -181,17 +182,18 @@ impl<'a> FormatWrite<'a> for AstNode<'a, TSTypeParameterInstantiation<'a>> {
         let is_arrow_function_vars = is_arrow_function_variable_type_argument(self);
 
         // Check if the first (and only) argument can be hugged.
-        // `f<T // c` + `>()`: a comment before the `>` needs the broken layout to stay in place.
+        // `f<T // c` + `>()`: a comment before the `>` needs the broken layout to stay in place, one ending a line before `T` too.
         let first_arg_can_be_hugged = params.len() == 1
             && params.first().is_some_and(|first_type| {
                 (matches!(first_type.as_ref(), TSType::TSNullKeyword(_))
-                    || should_hug_single_type(first_type.as_ref(), f))
+                    || should_hug_single_type(&first_type, f))
                     && !f.comments().has_comment_in_range(first_type.span().end, self.span.end)
+                    && !f.comments().has_leading_own_line_comment(first_type.span().start)
             });
 
         let format_params = format_with(|f| {
             f.join_with(&soft_line_break_or_space()).entries_with_trailing_separator(
-                params,
+                &params,
                 ",",
                 TrailingSeparator::Disallowed,
             );
@@ -208,7 +210,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, TSTypeParameterInstantiation<'a>> {
 }
 
 /// Check if a single type should be "hugged" (kept inline)
-fn should_hug_single_type(ty: &TSType, f: &JsFormatter<'_, '_>) -> bool {
+fn should_hug_single_type(ty: &AstNode<'_, '_, TSType<'_>>, f: &JsFormatter<'_, '_>) -> bool {
     // Simple types and object-like types can be hugged
     if is_simple_type(ty) || is_object_like_type(ty) {
         return true;
@@ -216,7 +218,7 @@ fn should_hug_single_type(ty: &TSType, f: &JsFormatter<'_, '_>) -> bool {
 
     // Check for union types with mostly void types and one object type
     // (e.g., `SomeType<ObjectType | null | undefined>`)
-    matches!(ty, TSType::TSUnionType(union) if should_hug_type(union, f))
+    matches!(ty.as_kind(), AstNodeKind::TSUnionType(union) if should_hug_type(&union, f))
 }
 
 /// Check if this type parameter instantiation is in an arrow function variable context
@@ -226,7 +228,7 @@ fn should_hug_single_type(ty: &TSType, f: &JsFormatter<'_, '_>) -> bool {
 /// const foo: SomeThing<{ [P in "x" | "y"]: number }> = () => {};
 /// ```
 fn is_arrow_function_variable_type_argument<'a>(
-    node: &AstNode<'a, TSTypeParameterInstantiation<'a>>,
+    node: &AstNode<'_, 'a, TSTypeParameterInstantiation<'a>>,
 ) -> bool {
     let Some(first) = node.params().first() else { unreachable!() };
 

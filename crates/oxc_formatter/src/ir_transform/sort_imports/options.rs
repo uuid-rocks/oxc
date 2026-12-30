@@ -1,6 +1,3 @@
-use std::fmt;
-use std::str::FromStr;
-
 pub use super::group_config::{GroupEntry, GroupName, ImportModifier, ImportSelector};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,28 +175,6 @@ impl SortOrder {
     }
 }
 
-impl FromStr for SortOrder {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "asc" => Ok(Self::Asc),
-            "desc" => Ok(Self::Desc),
-            _ => Err("Value not supported for SortOrder. Supported values are 'asc' and 'desc'."),
-        }
-    }
-}
-
-impl fmt::Display for SortOrder {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let s = match self {
-            SortOrder::Asc => "ASC",
-            SortOrder::Desc => "DESC",
-        };
-        f.write_str(s)
-    }
-}
-
 // JHPATCH: sortImports.collation values
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SortCollation {
@@ -213,20 +188,6 @@ pub enum SortCollation {
 impl SortCollation {
     pub const fn is_intl(self) -> bool {
         matches!(self, Self::Intl)
-    }
-}
-
-impl FromStr for SortCollation {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "natural" => Ok(Self::Natural),
-            "intl" => Ok(Self::Intl),
-            _ => Err(
-                "Value not supported for SortCollation. Supported values are 'natural' and 'intl'.",
-            ),
-        }
     }
 }
 

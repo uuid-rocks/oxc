@@ -1,5 +1,4 @@
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { defineConfig } from "tsdown";
 
 const require = createRequire(import.meta.url);
@@ -22,8 +21,8 @@ export default defineConfig({
     // They are not installed and not needed for us,
     // mark as external to suppress "UNRESOLVED_IMPORT" warnings.
     neverBundle: [
-      // Optional peer dependency; must be installed by the user
-      "vite-plus",
+      // Optional peer dependency in `npm/oxfmt/package.json`; must be installed by the user
+      "vite-plus/config",
       // Optional peer plugins that `prettier-plugin-tailwindcss` tries to dynamic import.
       "@prettier/plugin-oxc",
       "@prettier/plugin-hermes",
@@ -35,8 +34,6 @@ export default defineConfig({
       // prettier-plugin-svelte's peer dependency; must be installed by the user
       "svelte/compiler",
       // prettier-plugin-astro's dependency (native binding); must be installed by the user
-      // NOTE: The plugin depends on `^0.4.0`, but our peer range (`npm/oxfmt/package.json`) also allows `^0.5.0`,
-      // which Astro 7.3.5+ and our tests use. Drop `^0.4.0` once the plugin itself depends on `^0.5.0`.
       "@astrojs/compiler-rs",
     ],
     alwaysBundle: [
@@ -74,23 +71,6 @@ export default defineConfig({
     },
   },
   plugins: [
-    // JHPATCH: Route prettier-plugin-tailwindcss's Astro import to the proxy (astro.useProjectPlugin)
-    {
-      // `prettier-plugin-tailwindcss` wraps the Astro parsers once per process,
-      // the proxy forwards them to the Astro plugin of each format call (bundled or `astro.useProjectPlugin`)
-      name: "redirect-tailwind-astro-import",
-      resolveId(source, importer) {
-        if (
-          source === "prettier-plugin-astro"
-          && importer !== undefined
-          && /[\\/]prettier-plugin-tailwindcss[\\/]/.test(importer)
-        ) {
-          return fileURLToPath(
-            new URL("./src-js/libs/prettier-plugin-astro-proxy.ts", import.meta.url),
-          );
-        }
-      },
-    },
     {
       // Patch `prettier-plugin-astro`:
       // - Disable Sass formatting, see `DIVERGENCES.md#astro-style-lang-sass` for details.

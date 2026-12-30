@@ -4,8 +4,9 @@ use serde::Deserialize;
 use oxc_ast::{
     AstKind,
     ast::{
-        AssignmentTarget, ClassElement, ExportDefaultDeclarationKind, Expression, ObjectExpression,
-        ObjectPropertyKind, PropertyKey, Statement,
+        AssignmentExpression, AssignmentTarget, CallExpression, Class, ClassElement,
+        ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression, ObjectExpression,
+        ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement,
     },
 };
 use oxc_diagnostics::OxcDiagnostic;
@@ -22,7 +23,8 @@ use crate::{
     rule::{DefaultRuleConfig, Rule},
     utils::{
         InnermostFunction, arrow_function_returns, expression_returns,
-        find_innermost_function_with_jsx, function_returns, is_hoc_call, is_react_component_name,
+        find_innermost_function_with_jsx, function_returns, is_component_wrapper_call,
+        is_es6_component_class, is_react_component_name,
     },
 };
 
@@ -63,6 +65,7 @@ declare_oxc_lint!(
     DisplayName,
     react,
     pedantic,
+    recommended,
     config = DisplayNameConfig,
     version = "1.42.0",
     short_description = "Enforces that React components have a `displayName` property.",
@@ -177,7 +180,6 @@ impl Rule for DisplayName {
                     continue; // Name is valid displayName
                 }
 
-                // Check if this symbol has a displayName assignment via semantic references
                 if !has_display_name_via_semantic(symbol_id, component_info.name.as_ref(), ctx) {
                     components_to_report.push((component_info.span, component_info.is_context));
                 }
@@ -190,12 +192,10 @@ impl Rule for DisplayName {
                         check_context_assignment_references(symbol_id, decl_node, ctx)
                     });
 
-                if let Some(component_info) = context_assignment_info {
-                    // Check if this symbol has a displayName assignment
-                    if !has_display_name_via_semantic(symbol_id, component_info.name.as_ref(), ctx)
-                    {
-                        components_to_report.push((component_info.span, component_info.is_context));
-                    }
+                if let Some(component_info) = context_assignment_info
+                    && !has_display_name_via_semantic(symbol_id, component_info.name.as_ref(), ctx)
+                {
+                    components_to_report.push((component_info.span, component_info.is_context));
                 }
             }
         }
@@ -207,10 +207,13 @@ impl Rule for DisplayName {
             // Efficiently find export default by checking only top-level statements
             let program = ctx.nodes().program();
             for stmt in &program.body {
-                if let oxc_ast::ast::Statement::ExportDefaultDeclaration(export) = stmt {
-                    if let Some(component_info) =
-                        is_anonymous_export_component(export, ctx, ignore_transpiler_name)
-                    {
+                if let Statement::ExportDefaultDeclaration(export) = stmt {
+                    if let Some(component_info) = is_anonymous_export_component(
+                        export,
+                        ctx,
+                        &mut version_cache,
+                        ignore_transpiler_name,
+                    ) {
                         components_to_report.push((component_info.span, component_info.is_context));
                     }
                     break; // Only one export default per module
@@ -231,6 +234,7 @@ impl Rule for DisplayName {
                         // Handle: module.exports = () => <div />
                         if let Some(component_info) = is_module_exports_component(
                             assign,
+                            &mut version_cache,
                             ignore_transpiler_name,
                             check_context_objects,
                             ctx,
@@ -323,26 +327,8 @@ fn extract_member_expression_path(expr: &Expression) -> String {
 }
 
 /// Check if a call expression is a createContext call
-fn is_create_context_call(call: &oxc_ast::ast::CallExpression) -> bool {
+fn is_create_context_call(call: &CallExpression) -> bool {
     call.callee_name().is_some_and(|name| name == "createContext")
-}
-
-/// Check if a class extends React.Component or React.PureComponent
-fn extends_react_component(class: &oxc_ast::ast::Class) -> bool {
-    class.heritage_expression().is_some_and(|super_class| {
-        if let Some(member_expr) = super_class.as_member_expression()
-            && let Expression::Identifier(ident) = member_expr.object()
-        {
-            return ident.name == "React"
-                && member_expr
-                    .static_property_name()
-                    .is_some_and(|name| name == "Component" || name == "PureComponent");
-        }
-        if let Some(ident_reference) = super_class.get_identifier_reference() {
-            return ident_reference.name == "Component" || ident_reference.name == "PureComponent";
-        }
-        false
-    })
 }
 
 /// Check if a symbol has a displayName assignment via semantic references
@@ -353,7 +339,6 @@ fn has_display_name_via_semantic(
 ) -> bool {
     let component_name_str = component_name.map(CompactStr::as_str);
 
-    // Check all references to this symbol
     for reference in ctx.scoping().get_resolved_references(symbol_id) {
         if is_display_name_assignment_for_reference(reference, component_name_str, ctx) {
             return true;
@@ -381,7 +366,6 @@ fn check_context_assignment_references(
         None
     };
 
-    // Check all write references to this symbol
     for reference in ctx.scoping().get_resolved_references(symbol_id) {
         if !reference.is_write() {
             continue;
@@ -407,6 +391,91 @@ fn check_context_assignment_references(
     None
 }
 
+/// Classification of the component wrapped by a React component wrapper call
+/// (`memo`, `forwardRef`, or a configured wrapper function).
+#[derive(Debug)]
+enum WrapperComponentKind {
+    /// The call does not wrap a component that needs a `displayName`.
+    NotComponent,
+    /// The wrapped component already has a name (a named inner function or a
+    /// reference to a named component), which the transpiler uses.
+    Named,
+    /// The wrapped component is anonymous and missing a display name.
+    Anonymous,
+}
+
+/// Inspect a React component wrapper call and classify the component it wraps.
+///
+/// Handles curried HOCs by unwrapping nested wrapper calls, skips classes that
+/// do not need a `displayName`, and skips `React.memo(React.forwardRef(...))`
+/// on React versions where the name is inferred automatically.
+fn classify_wrapper_call(
+    call: &CallExpression<'_>,
+    ctx: &LintContext<'_>,
+    version_cache: &mut VersionCache,
+    ignore_transpiler_name: bool,
+) -> WrapperComponentKind {
+    let Some(callee_name) = call.callee_name() else {
+        return WrapperComponentKind::NotComponent;
+    };
+
+    let Some(first_arg) = call
+        .arguments
+        .first()
+        .and_then(|arg| arg.as_expression().map(Expression::get_inner_expression))
+    else {
+        return WrapperComponentKind::NotComponent;
+    };
+
+    let mut inner_component = first_arg;
+    while let Expression::CallExpression(inner_call) = inner_component {
+        if !is_component_wrapper_call(inner_call, ctx) {
+            return WrapperComponentKind::NotComponent;
+        }
+        let Some(next) = inner_call
+            .arguments
+            .first()
+            .and_then(|arg| arg.as_expression().map(Expression::get_inner_expression))
+        else {
+            return WrapperComponentKind::NotComponent;
+        };
+        inner_component = next;
+    }
+    match inner_component {
+        Expression::ClassExpression(class) => {
+            if !is_es6_component_class(class) || class_has_static_display_name(class) {
+                return WrapperComponentKind::NotComponent;
+            }
+            let reported_via_class_symbol = class.id.as_ref().is_some_and(|id| {
+                is_react_component_name(&id.name) && class_returns_jsx(class, ctx)
+            });
+            if class.id.is_some() && (!ignore_transpiler_name || reported_via_class_symbol) {
+                return WrapperComponentKind::NotComponent;
+            }
+        }
+        Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::Identifier(_) => {}
+        _ => return WrapperComponentKind::NotComponent,
+    }
+
+    if callee_name.ends_with("memo")
+        && let Expression::CallExpression(inner_call) = first_arg
+        && is_component_wrapper_call(inner_call, ctx)
+        && version_cache.get_memo_forwardref_compatible(ctx)
+    {
+        return WrapperComponentKind::NotComponent;
+    }
+
+    let inner_has_name = match first_arg {
+        Expression::FunctionExpression(func) => func.id.is_some(),
+        Expression::Identifier(_) => true,
+        _ => false,
+    };
+
+    if inner_has_name { WrapperComponentKind::Named } else { WrapperComponentKind::Anonymous }
+}
+
 /// Consolidate component detection logic
 fn is_react_component_node<'a>(
     node: &AstNode<'a>,
@@ -424,7 +493,6 @@ fn is_react_component_node<'a>(
             // That will be handled by checking write references in Phase 1
             decl.init.as_ref()?;
 
-            // Check for createContext
             if let Some(Expression::CallExpression(call)) = &decl.init
                 && is_create_context_call(call)
             {
@@ -442,40 +510,27 @@ fn is_react_component_node<'a>(
                 && let Some(callee_name) = call.callee_name()
             {
                 // Check for HOC patterns
-                if is_hoc_call(callee_name, ctx) {
-                    // Handle React.memo(React.forwardRef(...)) - skip if version compatible
-                    if callee_name.ends_with("memo")
-                        && let Some(first_arg) = call.arguments.first()
-                        && let Some(Expression::CallExpression(inner_call)) =
-                            first_arg.as_expression()
-                        && let Some(inner_callee_name) = inner_call.callee_name()
-                        && is_hoc_call(inner_callee_name, ctx)
-                        && version_cache.get_memo_forwardref_compatible(ctx)
-                    {
-                        return None;
-                    }
-
-                    // For HOCs, check if the inner function/component has a name
-                    // If the first argument is a named function or identifier, that counts as having a name
-                    let inner_has_name = if let Some(first_arg) = call.arguments.first() {
-                        match first_arg.as_expression() {
-                            Some(Expression::FunctionExpression(func)) => func.id.is_some(),
-                            Some(Expression::Identifier(_)) => true, // Reference to named component
-                            _ => false,
-                        }
-                    } else {
-                        false
+                if is_component_wrapper_call(call, ctx) {
+                    return match classify_wrapper_call(
+                        call,
+                        ctx,
+                        version_cache,
+                        ignore_transpiler_name,
+                    ) {
+                        WrapperComponentKind::Named => Some(ReactComponentInfo {
+                            span: decl.id.span(),
+                            is_context: false,
+                            name,
+                        }),
+                        WrapperComponentKind::Anonymous => Some(ReactComponentInfo {
+                            span: decl.id.span(),
+                            is_context: false,
+                            name: None,
+                        }),
+                        WrapperComponentKind::NotComponent => None,
                     };
-
-                    // Return component info with name only if inner function has a name
-                    return Some(ReactComponentInfo {
-                        span: decl.id.span(),
-                        is_context: false,
-                        name: if inner_has_name { name } else { None },
-                    });
                 }
 
-                // Check for createReactClass
                 if callee_name == "createClass" || callee_name == "createReactClass" {
                     if !has_create_react_class_display_name(call, ignore_transpiler_name) {
                         return Some(ReactComponentInfo {
@@ -624,12 +679,12 @@ fn has_component_methods_in_object(
     ignore_transpiler_name: bool,
 ) -> bool {
     for prop in &obj_expr.properties {
-        if let ObjectPropertyKind::ObjectProperty(obj_prop) = prop
+        if let ObjectPropertyKind::MethodProperty(obj_prop) = prop
             && let PropertyKey::StaticIdentifier(ident) = &obj_prop.key
-            && obj_prop.method
+            && obj_prop.kind == ObjectMethodKind::Method
             && ignore_transpiler_name
             && is_react_component_name(&ident.name)
-            && matches!(&obj_prop.value, Expression::FunctionExpression(f) if function_returns(f, ctx).has_jsx())
+            && function_returns(&obj_prop.value, ctx).has_jsx()
         {
             return true;
         }
@@ -639,22 +694,12 @@ fn has_component_methods_in_object(
 
 /// Handle anonymous export default components
 fn is_anonymous_export_component(
-    export: &oxc_ast::ast::ExportDefaultDeclaration,
+    export: &ExportDefaultDeclaration,
     ctx: &LintContext,
+    version_cache: &mut VersionCache,
     ignore_transpiler_name: bool,
 ) -> Option<ReactComponentInfo> {
     match &export.declaration {
-        ExportDefaultDeclarationKind::ArrowFunctionExpression(func)
-            if arrow_function_returns(func, ctx).has_jsx() =>
-        {
-            return Some(ReactComponentInfo { span: export.span, is_context: false, name: None });
-        }
-        ExportDefaultDeclarationKind::FunctionExpression(func)
-            if function_returns(func, ctx).has_jsx()
-                && (func.id.is_none() || ignore_transpiler_name) =>
-        {
-            return Some(ReactComponentInfo { span: export.span, is_context: false, name: None });
-        }
         ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
             // Named default-export functions are handled in phase 1 via symbols/references.
             // Keep this path for anonymous default-export functions only.
@@ -665,18 +710,47 @@ fn is_anonymous_export_component(
                     name: None,
                 });
             }
+            return None;
         }
         ExportDefaultDeclarationKind::ClassDeclaration(class) => {
             return check_class_component(class, export.span, ctx, ignore_transpiler_name);
         }
         _ => {}
     }
-    None
+
+    match export.declaration.as_expression().map(Expression::get_inner_expression) {
+        Some(Expression::ArrowFunctionExpression(func))
+            if arrow_function_returns(func, ctx).has_jsx() =>
+        {
+            Some(ReactComponentInfo { span: export.span, is_context: false, name: None })
+        }
+        Some(Expression::FunctionExpression(func))
+            if function_returns(func, ctx).has_jsx()
+                && (func.id.is_none()
+                    || (ignore_transpiler_name
+                        && !func
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| is_react_component_name(&id.name)))) =>
+        {
+            Some(ReactComponentInfo { span: export.span, is_context: false, name: None })
+        }
+        Some(Expression::CallExpression(call))
+            if is_component_wrapper_call(call, ctx)
+                && matches!(
+                    classify_wrapper_call(call, ctx, version_cache, ignore_transpiler_name),
+                    WrapperComponentKind::Anonymous
+                ) =>
+        {
+            Some(ReactComponentInfo { span: export.span, is_context: false, name: None })
+        }
+        _ => None,
+    }
 }
 
 /// Check if a class is a React component that needs displayName
 fn check_class_component(
-    class: &oxc_ast::ast::Class,
+    class: &Class,
     span: Span,
     ctx: &LintContext,
     ignore_transpiler_name: bool,
@@ -700,7 +774,7 @@ fn check_class_component(
         return Some(ReactComponentInfo { span, is_context: false, name: None });
     }
 
-    if extends_react_component(class) {
+    if is_es6_component_class(class) {
         return Some(ReactComponentInfo { span, is_context: false, name: None });
     }
 
@@ -709,7 +783,8 @@ fn check_class_component(
 
 /// Handle module.exports assignments
 fn is_module_exports_component(
-    assign: &oxc_ast::ast::AssignmentExpression,
+    assign: &AssignmentExpression,
+    version_cache: &mut VersionCache,
     ignore_transpiler_name: bool,
     check_context_objects: bool,
     ctx: &LintContext,
@@ -719,7 +794,7 @@ fn is_module_exports_component(
         && ident.name == "module"
         && member.property.name == "exports"
     {
-        match &assign.right {
+        match assign.right.get_inner_expression() {
             Expression::ArrowFunctionExpression(func)
                 if arrow_function_returns(func, ctx).has_jsx() =>
             {
@@ -740,7 +815,18 @@ fn is_module_exports_component(
                 });
             }
             Expression::CallExpression(call) => {
-                if let Some(callee_name) = call.callee_name() {
+                if is_component_wrapper_call(call, ctx) {
+                    if matches!(
+                        classify_wrapper_call(call, ctx, version_cache, ignore_transpiler_name),
+                        WrapperComponentKind::Anonymous
+                    ) {
+                        return Some(ReactComponentInfo {
+                            span: assign.span,
+                            is_context: false,
+                            name: None,
+                        });
+                    }
+                } else if let Some(callee_name) = call.callee_name() {
                     if callee_name == "createClass" || callee_name == "createReactClass" {
                         if !has_create_react_class_display_name(call, ignore_transpiler_name) {
                             return Some(ReactComponentInfo {
@@ -813,7 +899,7 @@ fn test_react_version_for_memo_forwardref_internal(version: Option<&ReactVersion
 
 /// Check if a createReactClass call has a displayName property
 fn has_create_react_class_display_name(
-    call: &oxc_ast::ast::CallExpression,
+    call: &CallExpression,
     ignore_transpiler_name: bool,
 ) -> bool {
     call.arguments.iter().any(|arg| {
@@ -832,7 +918,7 @@ fn has_create_react_class_display_name(
 }
 
 /// Check if a class has a static displayName property
-fn class_has_static_display_name(class: &oxc_ast::ast::Class) -> bool {
+fn class_has_static_display_name(class: &Class) -> bool {
     class.body.body.iter().any(|element| match element {
         ClassElement::MethodDefinition(method_def) => {
             method_def.r#static && method_def.key.is_specific_static_name("displayName")
@@ -845,7 +931,7 @@ fn class_has_static_display_name(class: &oxc_ast::ast::Class) -> bool {
 }
 
 /// Check if a class returns JSX from any of its methods.
-fn class_returns_jsx(class: &oxc_ast::ast::Class, ctx: &LintContext) -> bool {
+fn class_returns_jsx(class: &Class, ctx: &LintContext) -> bool {
     class.body.body.iter().any(|element| {
         if let ClassElement::MethodDefinition(method_def) = element {
             return function_returns(&method_def.value, ctx).has_jsx();
@@ -1800,6 +1886,59 @@ fn test() {
             None,
             None,
         ),
+        (
+            r#"
+                const createMemo = (fn) => fn;
+                export function useLookup() {
+                    const memo = createMemo((a, b) => a + b);
+                    const value = memo("x", "y");
+                    return value;
+                }
+            "#,
+            None,
+            None,
+        ),
+        ("const memo = fn => fn; const Component = memo(() => <li />);", None, None),
+        (r#"const forwardRef = fn => fn; const value = forwardRef("x");"#, None, None),
+        (r#"import { memo } from 'react'; const value = memo("x");"#, None, None),
+        (r#"import { forwardRef } from 'react'; const value = forwardRef("x");"#, None, None),
+        ("const forwardRef = fn => fn; const Component = forwardRef(() => <li />);", None, None),
+        ("import { memo } from 'other'; const Component = memo(() => <li />);", None, None),
+        ("import { memo } from 'react'; function useValue(memo) { const value = memo(() => <li />); }", None, None),
+        ("const utils = { memo: fn => fn }; const Component = utils.memo(() => <li />);", None, None),
+        ("const memo = fn => fn; const make = () => memo(() => <li />);", None, None),
+        ("import { memo } from 'react'; const value = memo();", None, None),
+        ("const value = React.memo(42);", None, None),
+        ("const value = React.forwardRef(null);", None, None),
+        ("const value = React.memo({});", None, None),
+        ("const value = React.memo(...components);", None, None),
+        ("const value = React.memo(getComponent());", None, None),
+        (r#"const value = React.memo(React.forwardRef("x"));"#, None, None),
+        ("const C = React.memo(class C extends React.Component { render() { return <div />; } });", None, None),
+        (r#"const C = React.memo(class extends React.Component { static displayName = "C"; render() { return <div />; } });"#, None, None),
+        ("const C = React.memo(class { render() { return <div />; } });", None, None),
+        ("import { memo } from 'react'; export default memo(function Named() { return <li />; });", None, None),
+        ("import { memo } from 'react'; function Named() { return <li />; } export default memo(Named);", None, None),
+        ("import { memo } from 'other'; export default memo(() => <li />);", None, None),
+        (
+            "import { memo, forwardRef } from 'react';
+                    export default memo(forwardRef(() => <li />));
+                  ",
+            None,
+            Some(serde_json::json!({ "settings": {        "react": {          "version": "16.14.0",        },      } })),
+        ),
+        ("import { memo } from 'react'; function Named() { return <li />; } export default memo(Named as React.FC);", None, None),
+        ("import { memo } from 'react'; function Named() { return <li />; } export default memo((Named));", None, None),
+        ("import { memo } from 'react'; export default memo((function Named() { return <li />; }));", None, None),
+        (
+            "import { memo, forwardRef } from 'react';
+                    export default memo((forwardRef(() => <li />)));
+                  ",
+            None,
+            Some(serde_json::json!({ "settings": {        "react": {          "version": "16.14.0",        },      } })),
+        ),
+        ("const React = require('react'); function Named() { return <li />; } module.exports = React.memo(Named);", None, None),
+        ("const React = require('react'); module.exports = React.memo(function Named() { return <li />; });", None, None),
     ];
 
     let fail = vec![
@@ -2266,6 +2405,68 @@ fn test() {
             "export default function Hello() {
   return <div>Hello {this.props.name}</div>;
 }",
+            Some(serde_json::json!([{ "ignoreTranspilerName": true }])),
+            None,
+        ),
+        ("import { memo } from 'react'; const Component = memo(() => <li />);", None, None),
+        ("import { forwardRef } from 'react'; const Component = forwardRef(() => <li />);", None, None),
+        (r#"const { memo } = require("react"); const Component = memo(() => <li />);"#, None, None),
+        ("const { forwardRef } = React; const Component = forwardRef(() => <li />);", None, None),
+        ("const memo = React.memo; const Component = memo(() => <li />);", None, None),
+        (r#"const forwardRef = require("react").forwardRef; const Component = forwardRef(() => <li />);"#, None, None),
+        ("import { memo } from 'react'; const Component = memo(function () {});", None, None),
+        ("import { memo } from 'react'; export default memo(() => <li />);", None, None),
+        ("import { forwardRef } from 'react'; export default forwardRef(() => <li />);", None, None),
+        ("export default React.memo(() => <li />);", None, None),
+        ("export default React.forwardRef(() => <li />);", None, None),
+        ("import { memo } from 'react'; export default (memo(() => <li />));", None, None),
+        ("import { memo } from 'react'; export default memo(() => <li />) as React.FC;", None, None),
+        ("import { memo } from 'react'; export default memo(() => <li />) satisfies React.FC;", None, None),
+        ("const React = require('react'); module.exports = React.memo(() => <li />);", None, None),
+        ("const { memo } = require('react'); module.exports = memo(() => <li />);", None, None),
+        ("const React = require('react'); module.exports = (React.memo(() => <li />));", None, None),
+        (
+            "import { memo } from 'react';
+
+                    export default memo(() => <div />);
+
+                    const B = memo(() => <div />);
+                    export { B };
+                  ",
+            None,
+            None,
+        ),
+        (
+            "import { memo, forwardRef } from 'react';
+                    export default memo(forwardRef(() => <li />));
+                  ",
+            None,
+            Some(serde_json::json!({ "settings": {        "react": {          "version": "15.6.0",        },      } })),
+        ),
+        (
+            "const memo = fn => fn; const Component = memo(() => <li />);",
+            None,
+            Some(serde_json::json!({ "settings": { "react": { "componentWrapperFunctions": ["memo"] } } })),
+        ),
+        ("const C = React.memo(class extends React.Component { render() { return <div />; } });", None, None),
+        ("const C = React.memo(class extends React.Component {});", None, None),
+        (
+            "const C = React.memo(class Named extends React.Component { render() { return null; } });",
+            Some(serde_json::json!([{ "ignoreTranspilerName": true }])),
+            None,
+        ),
+        (
+            "const C = React.memo(class Named extends React.Component {});",
+            Some(serde_json::json!([{ "ignoreTranspilerName": true }])),
+            None,
+        ),
+        (
+            "const C = React.memo(class named extends React.Component { render() { return <div />; } });",
+            Some(serde_json::json!([{ "ignoreTranspilerName": true }])),
+            None,
+        ),
+        (
+            "const C = React.memo(class Named extends React.Component { render() { return <div />; } });",
             Some(serde_json::json!([{ "ignoreTranspilerName": true }])),
             None,
         ),

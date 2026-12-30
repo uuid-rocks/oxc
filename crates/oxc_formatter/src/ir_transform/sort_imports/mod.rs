@@ -190,17 +190,20 @@ fn transform<'a>(
     let mut inside_multiline_import = false;
     // Trailing comments emitted via `line_suffix(...)` live inside `StartLineSuffix..End`,
     // and any `Line(_)` inside is for output positioning, not a real line boundary.
-    // e.g. ```import "a"; <StartLineSuffix> Line(Empty) Text("// trailing") <EndLineSuffix>```
+    // e.g. ```import "a"; <StartLineSuffix> Space Text("// trailing") <EndLineSuffix>```
     let mut inside_line_suffix = false;
     // JHPATCH: Line-splitting state for comments with hoist (sortImports.hoist)
     // A block comment that starts the file is followed by `Line(SoftOrSpace)`,
     // which prints as a line break at the top level.
     // With `hoist`, it splits lines so that the comment can stay at the top.
     let mut after_top_level_comment = false;
-    // A trailing comment on its own line after the last statement is a line suffix
-    // that starts with a line break. With `hoist`, it is a line of its own,
-    // so that it stays after the imports.
-    let mut inside_own_line_suffix = false;
+    // Comments after the last statement are the last import's own-line trailing comments,
+    // emitted as `line_suffix(...)`s whose first one starts with a line break:
+    // ```import "a"; <StartLineSuffix> Line(Empty) Text("// tail") <EndLineSuffix>```
+    // They follow no particular import, so everything from there to the chunk end is its tail,
+    // kept verbatim after the sorted imports.
+    // (Inside a multiline import, the same shape is a specifier's trailing comment.)
+    let mut tail_start = None;
     let comment_label = LabelId::of(JsLabels::Comment);
     let import_label = LabelId::of(JsLabels::ImportDeclaration);
     // JHPATCH: Read suppressed imports as imports (sortImports.partitionBySideEffect)
@@ -216,48 +219,18 @@ fn transform<'a>(
                         inside_multiline_import = true;
                     }
                 }
-                // JHPATCH: Split an own-line trailing comment into its own line (sortImports.hoist)
-                Tag::StartLineSuffix => {
-                    inside_line_suffix = true;
-                    if options.hoist
-                        && !inside_comment
-                        && !inside_multiline_import
+                Tag::StartLineSuffix(_)
+                    if !inside_multiline_import
                         && matches!(
                             prev_elements.get(idx + 1),
-                            Some(FormatElement::Line(LineMode::Hard | LineMode::Empty))
-                        )
-                    {
-                        inside_own_line_suffix = true;
-                        if current_line_start < idx {
-                            lines.push(SourceLine::from_element_range(
-                                prev_elements,
-                                current_line_start..idx,
-                                LineMode::Hard,
-                            ));
-                        }
-                        current_line_start = idx;
-                    }
+                            Some(FormatElement::Line(LineMode::Empty | LineMode::Hard))
+                        ) =>
+                {
+                    tail_start = Some(idx);
+                    break;
                 }
-                Tag::EndLineSuffix => {
-                    inside_line_suffix = false;
-                    // JHPATCH: Keep comments that follow an own-line trailing comment on its line (sortImports.hoist)
-                    let continues_line = matches!(
-                        prev_elements.get(idx + 1),
-                        Some(FormatElement::Tag(Tag::StartLineSuffix))
-                    ) && !matches!(
-                        prev_elements.get(idx + 2),
-                        Some(FormatElement::Line(LineMode::Hard | LineMode::Empty))
-                    );
-                    if inside_own_line_suffix && !continues_line {
-                        inside_own_line_suffix = false;
-                        lines.push(SourceLine::from_element_range(
-                            prev_elements,
-                            current_line_start..idx + 1,
-                            LineMode::Hard,
-                        ));
-                        current_line_start = idx + 1;
-                    }
-                }
+                Tag::StartLineSuffix(_) => inside_line_suffix = true,
+                Tag::EndLineSuffix => inside_line_suffix = false,
                 Tag::EndLabelled => {
                     // `EndLabelled` doesn't carry the label ID.
                     // Neither label is expected to nest, so this naive reset is sufficient.
@@ -309,14 +282,15 @@ fn transform<'a>(
     }
     // The chunk doesn't end with a `Line(Hard)`,
     // so the in-loop flush above won't catch the last line.
-    if current_line_start < prev_elements.len() {
+    let lines_end = tail_start.unwrap_or(prev_elements.len());
+    if current_line_start < lines_end {
         debug_assert!(
             !inside_comment && !inside_multiline_import && !inside_line_suffix,
             "Unbalanced labelled tags at end of chunk"
         );
         lines.push(SourceLine::from_element_range(
             prev_elements,
-            current_line_start..prev_elements.len(),
+            current_line_start..lines_end,
             LineMode::Hard,
         ));
     }
@@ -685,6 +659,9 @@ fn transform<'a>(
     // but the input chunk had none. Pop it to match the input shape.
     debug_assert!(matches!(next_elements.last(), Some(FormatElement::Line(_))));
     next_elements.pop();
+    if let Some(tail_start) = tail_start {
+        next_elements.extend(prev_elements[tail_start..].iter().cloned());
+    }
 
     next_elements
 }

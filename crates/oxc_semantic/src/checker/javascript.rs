@@ -3,12 +3,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use oxc_allocator::GetAddress;
 use oxc_ast::{AstKind, ast::*};
-use oxc_ecmascript::{BoundNames, IsSimpleParameterList, PropName};
-use oxc_span::{Span, best_match};
+use oxc_ecmascript::{IsSimpleParameterList, PropName};
+use oxc_span::{GetSpan, Span, best_match};
 use oxc_str::Ident;
 use oxc_syntax::{
     class::{ClassId, ElementKind},
-    number::NumberBase,
     operator::UnaryOperator,
     scope::{ScopeFlags, ScopeId},
     symbol::SymbolFlags,
@@ -83,11 +82,22 @@ pub fn check_import_value_redeclarations(ctx: &SemanticBuilder<'_>) {
 
 pub fn check_duplicate_class_elements(ctx: &SemanticBuilder<'_>) {
     let classes = &ctx.class_table_builder.classes;
+    let is_typescript = ctx.source_type.is_typescript();
     classes.iter_enumerated().for_each(|(class_id, _)| {
         let elements = &classes.elements[class_id];
-        let mut defined_elements =
-            FxHashMap::with_capacity_and_hasher(elements.len(), FxBuildHasher);
+        if elements.len() < 2 {
+            return;
+        }
+        let mut defined_elements = None;
         for (element_id, element) in elements.iter_enumerated() {
+            // JavaScript permits duplicate public names. Constructors are checked separately.
+            if !element.is_private && !is_typescript {
+                continue;
+            }
+            // All-public JavaScript classes need no duplicate-name map.
+            let defined_elements = defined_elements.get_or_insert_with(|| {
+                FxHashMap::with_capacity_and_hasher(elements.len(), FxBuildHasher)
+            });
             // Public and private names belong to separate namespaces.
             let previous =
                 defined_elements.entry((&element.name, element.is_private)).or_insert([None; 2]);
@@ -104,15 +114,13 @@ pub fn check_duplicate_class_elements(ctx: &SemanticBuilder<'_>) {
             if let Some(prev_element_id) = prev_element_id {
                 let prev_element = &elements[prev_element_id];
 
-                let mut is_duplicate = element.is_private == prev_element.is_private
-                    && if element.kind.is_setter_or_getter()
-                        && prev_element.kind.is_setter_or_getter()
-                    {
-                        element.kind == prev_element.kind
-                            || element.r#static != prev_element.r#static
-                    } else {
-                        true
-                    };
+                let mut is_duplicate = if element.kind.is_setter_or_getter()
+                    && prev_element.kind.is_setter_or_getter()
+                {
+                    element.kind == prev_element.kind || element.r#static != prev_element.r#static
+                } else {
+                    true
+                };
 
                 // * It is a Syntax Error if PrivateBoundIdentifiers of ClassElementList contains any duplicate entries,
                 // unless the name is used once for a getter and once for a setter and in no other entries,
@@ -120,13 +128,9 @@ pub fn check_duplicate_class_elements(ctx: &SemanticBuilder<'_>) {
                 // For TypeScript, public elements with different static status are allowed (overloads, etc.),
                 // but private identifiers follow the same rules as JavaScript - static and instance
                 // elements cannot share the same private name.
-                is_duplicate = if element.is_private {
-                    is_duplicate
-                } else if ctx.source_type.is_typescript() {
-                    element.r#static == prev_element.r#static && is_duplicate
-                } else {
-                    false
-                };
+                if !element.is_private {
+                    is_duplicate &= element.r#static == prev_element.r#static;
+                }
 
                 if is_duplicate {
                     #[cold]
@@ -140,7 +144,7 @@ pub fn check_duplicate_class_elements(ctx: &SemanticBuilder<'_>) {
                             && ctx.source_type.is_typescript()
                         {
                             ctx.error(diagnostics::static_and_instance_private_identifier(
-                                &element.name,
+                                element.name.display(),
                                 prev_element.span,
                                 element.span,
                             ));
@@ -165,7 +169,19 @@ pub fn check_duplicate_class_elements(ctx: &SemanticBuilder<'_>) {
 pub fn check_identifier(name: &str, span: Span, ctx: &SemanticBuilder<'_>) {
     match name {
         "await" => {
-            if ctx.in_ambient_context() {
+            if ctx.in_ambient_context()
+                || (ctx.source_type.is_typescript()
+                    // Signature parameters and types have their own await context.
+                    // Computed keys are evaluated in the enclosing context.
+                    && ctx.ancestry().ancestor_kinds().any(|kind| match kind {
+                        AstKind::TSMethodSignature(sig) => !sig.key.span().contains_inclusive(span),
+                        AstKind::TSPropertySignature(sig) => !sig.key.span().contains_inclusive(span),
+                        AstKind::TSCallSignatureDeclaration(_)
+                        | AstKind::TSConstructSignatureDeclaration(_)
+                        | AstKind::TSIndexSignature(_) => true,
+                        _ => false,
+                    }))
+            {
                 return;
             }
 
@@ -199,6 +215,24 @@ pub fn check_identifier(name: &str, span: Span, ctx: &SemanticBuilder<'_>) {
             ctx.error(diagnostics::reserved_keyword(name, span, context));
         }
         _ => {}
+    }
+}
+
+pub fn check_index_signature_name(ident: &TSIndexSignatureName<'_>, ctx: &SemanticBuilder<'_>) {
+    if !ctx.strict_mode() || ctx.in_ambient_context() || ctx.source_type.is_typescript_definition()
+    {
+        return;
+    }
+    let name = ident.name.as_str();
+    let span = Span::new(ident.span.start, ident.type_annotation.span.start);
+    if matches!(name, "eval" | "arguments") {
+        ctx.error(diagnostics::unexpected_identifier_assign(
+            name,
+            span,
+            unexpected_identifier_assign_context(ctx),
+        ));
+    } else if name != "await" {
+        check_identifier(name, span, ctx);
     }
 }
 
@@ -276,7 +310,7 @@ pub fn check_binding_identifier(ident: &BindingIdentifier, ctx: &SemanticBuilder
                         }
                         break;
                     }
-                    AstKind::Function(_) => break,
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => break,
                     _ => {}
                 }
             }
@@ -293,39 +327,17 @@ pub fn check_identifier_reference(ident: &IdentifierReference, ctx: &SemanticBui
 
     //  Static Semantics: AssignmentTargetType
     //  1. If this IdentifierReference is contained in strict mode code and StringValue of Identifier is "eval" or "arguments", return invalid.
-    if matches!(ident.name.as_str(), "arguments" | "eval") && ctx.strict_mode() {
-        for node_kind in ctx.ancestry().ancestor_kinds() {
-            match node_kind {
-                // Only check for actual assignment contexts, not member expression access
-                AstKind::ObjectAssignmentTarget(_)
-                | AstKind::AssignmentTargetPropertyIdentifier(_)
-                | AstKind::UpdateExpression(_)
-                | AstKind::ArrayAssignmentTarget(_) => {
-                    return ctx.error(diagnostics::unexpected_identifier_assign(
-                        &ident.name,
-                        ident.span,
-                        unexpected_identifier_assign_context(ctx),
-                    ));
-                }
-                AstKind::AssignmentExpression(assign_expr) => {
-                    // only throw error if arguments or eval are being assigned to
-                    if let AssignmentTarget::AssignmentTargetIdentifier(target_ident) =
-                        &assign_expr.left
-                        && target_ident.name == ident.name
-                    {
-                        return ctx.error(diagnostics::unexpected_identifier_assign(
-                            &ident.name,
-                            ident.span,
-                            unexpected_identifier_assign_context(ctx),
-                        ));
-                    }
-                }
-                m if m.is_member_expression_kind() => {
-                    break;
-                }
-                _ => {}
-            }
-        }
+    if matches!(ident.name.as_str(), "arguments" | "eval")
+        && ctx.strict_mode()
+        // Reference flags distinguish assignment targets (including for-in/of) from
+        // reads in computed keys and default initializers within the same pattern.
+        && ctx.scoping.get_reference(ident.reference_id.get().unwrap()).flags().is_write()
+    {
+        return ctx.error(diagnostics::unexpected_identifier_assign(
+            &ident.name,
+            ident.span,
+            unexpected_identifier_assign_context(ctx),
+        ));
     }
 
     // FieldDefinition : ClassElementName Initializeropt
@@ -333,11 +345,11 @@ pub fn check_identifier_reference(ident: &IdentifierReference, ctx: &SemanticBui
     // ClassStaticBlockBody : ClassStaticBlockStatementList
     //   It is a Syntax Error if ContainsArguments of ClassStaticBlockStatementList is true.
 
-    if ident.name == "arguments" {
+    if ident.name == "arguments" && ctx.class_table_builder.current_class_id.is_some() {
         let mut previous_node_address = ctx.ancestry().current_address();
         for node_kind in ctx.ancestry().ancestor_kinds() {
             match node_kind {
-                AstKind::Function(_) => break,
+                AstKind::Function(_) | AstKind::TSTypeQuery(_) => break,
                 AstKind::PropertyDefinition(prop)
                     if prop
                         .value
@@ -375,7 +387,11 @@ fn check_private_identifier(ctx: &SemanticBuilder<'_>) {
     if let Some(class_id) = ctx.class_table_builder.current_class_id {
         let mut available_names: Option<Vec<&str>> = None;
         for reference in ctx.class_table_builder.classes.iter_private_identifiers(class_id) {
-            if !ctx.class_table_builder.classes.ancestors(class_id).any(|class_id| {
+            // Reference creation already searched this class's complete element table.
+            if !reference.element_ids.is_empty() {
+                continue;
+            }
+            if !ctx.class_table_builder.classes.ancestors(class_id).skip(1).any(|class_id| {
                 ctx.class_table_builder.classes.has_private_definition(class_id, reference.name)
             }) {
                 let names = available_names.get_or_insert_with(|| {
@@ -406,25 +422,32 @@ fn check_private_identifier(ctx: &SemanticBuilder<'_>) {
 }
 
 pub fn check_number_literal(lit: &NumericLiteral, ctx: &SemanticBuilder<'_>) {
-    // NumericLiteral :: legacy_octalIntegerLiteral
+    // NumericLiteral :: LegacyOctalIntegerLiteral
     // DecimalIntegerLiteral :: NonOctalDecimalIntegerLiteral
     // * It is a Syntax Error if the source text matched by this production is strict mode code.
-    fn leading_zero(s: Option<Str>) -> bool {
-        if let Some(s) = s {
-            let bytes = s.as_bytes();
-            return bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit();
-        }
-        false
+
+    // `raw` is `None` if AST did not come from the parser. Skip checks in that case.
+    let Some(raw) = lit.raw else { return };
+
+    // TypeScript disallows both productions even in non-strict scripts.
+    // Both productions begin with `0` followed by a decimal digit
+    let is_ts = ctx.source_type.is_typescript();
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2
+        || bytes[0] != b'0'
+        || !bytes[1].is_ascii_digit()
+        || !(ctx.strict_mode() || is_ts)
+    {
+        return;
     }
 
-    match lit.base {
-        NumberBase::Octal if leading_zero(lit.raw) && ctx.strict_mode() => {
-            ctx.error(diagnostics::legacy_octal(lit.span));
-        }
-        NumberBase::Decimal | NumberBase::Float if leading_zero(lit.raw) && ctx.strict_mode() => {
-            ctx.error(diagnostics::leading_zero_decimal(lit.span));
-        }
-        _ => {}
+    // `LegacyOctalIntegerLiteral` contains only octal digits (`017`).
+    // `NonOctalDecimalIntegerLiteral` contains an `8` or `9` (`08`), and may be followed by
+    // a fraction or exponent (`08.5`, `08e1`).
+    if bytes[1..].iter().all(|&b| matches!(b, b'0'..=b'7')) {
+        ctx.error(diagnostics::octal_literal(lit.span, is_ts));
+    } else {
+        ctx.error(diagnostics::leading_zero_decimal(lit.span, is_ts));
     }
 }
 
@@ -436,12 +459,16 @@ pub fn check_string_literal(lit: &StringLiteral, ctx: &SemanticBuilder<'_>) {
     //   legacy_octalEscapeSequence
     //   non_octal_decimal_escape_sequence
     // It is a Syntax Error if the source text matched by this production is strict mode code.
-    if !ctx.strict_mode() || matches!(ctx.ancestry().parent_kind(), AstKind::JSXAttribute(_)) {
-        return;
-    }
-    let raw = lit.span.source_text(ctx.source_text);
-    let raw_len = raw.len();
-    if raw_len != lit.value.len() {
+    // TypeScript also rejects these escapes in non-strict scripts.
+    // Quotes contribute two bytes, and every escape contracts the cooked WTF-8 value.
+    // Equal content lengths therefore prove that there are no escapes to check.
+    let is_ts = ctx.source_type.is_typescript();
+    if lit.span.size() as usize != lit.value.len() + 2
+        && (ctx.strict_mode() || is_ts)
+        && !matches!(ctx.ancestry().parent_kind(), AstKind::JSXAttribute(_))
+    {
+        let raw = lit.span.source_text(ctx.source_text);
+        let raw_len = raw.len();
         if raw_len >= MIN_STRING_SIZE_FOR_BATCH_CHECK {
             let raw_bytes = raw.as_bytes();
             // Exclude the last byte (closing quote) from the search haystack.
@@ -470,14 +497,16 @@ pub fn check_string_literal(lit: &StringLiteral, ctx: &SemanticBuilder<'_>) {
                     b'0' => {
                         let following_byte = raw_bytes.get(backslash_index + 2);
                         if following_byte.is_some_and(u8::is_ascii_digit) {
-                            return ctx.error(diagnostics::legacy_octal(lit.span));
+                            return ctx.error(diagnostics::octal_escape(lit.span, is_ts));
                         }
                     }
                     b'1'..=b'7' => {
-                        return ctx.error(diagnostics::legacy_octal(lit.span));
+                        return ctx.error(diagnostics::octal_escape(lit.span, is_ts));
                     }
                     b'8'..=b'9' => {
-                        return ctx.error(diagnostics::non_octal_decimal_escape_sequence(lit.span));
+                        return ctx.error(diagnostics::non_octal_decimal_escape_sequence(
+                            lit.span, is_ts,
+                        ));
                     }
                     _ => {}
                 }
@@ -488,14 +517,15 @@ pub fn check_string_literal(lit: &StringLiteral, ctx: &SemanticBuilder<'_>) {
                 if b == b'\\' {
                     match bytes.next() {
                         Some(b'0') if bytes.peek().is_some_and(u8::is_ascii_digit) => {
-                            return ctx.error(diagnostics::legacy_octal(lit.span));
+                            return ctx.error(diagnostics::octal_escape(lit.span, is_ts));
                         }
                         Some(b'1'..=b'7') => {
-                            return ctx.error(diagnostics::legacy_octal(lit.span));
+                            return ctx.error(diagnostics::octal_escape(lit.span, is_ts));
                         }
                         Some(b'8'..=b'9') => {
-                            return ctx
-                                .error(diagnostics::non_octal_decimal_escape_sequence(lit.span));
+                            return ctx.error(diagnostics::non_octal_decimal_escape_sequence(
+                                lit.span, is_ts,
+                            ));
                         }
                         _ => {}
                     }
@@ -539,7 +569,7 @@ pub fn check_variable_declaration(decl: &VariableDeclaration, ctx: &SemanticBuil
     {
         ctx.error(diagnostics::using_declaration_not_allowed_in_script(decl.span));
     }
-    if decl.kind.is_await() && is_in_class_static_block(ctx) {
+    if decl.kind.is_await_using() && is_in_class_static_block(ctx) {
         ctx.error(diagnostics::class_static_block_await_using(decl.span));
     }
 }
@@ -586,41 +616,6 @@ pub fn check_function_declaration_in_labeled_statement<'a>(
             ctx.error(diagnostics::function_declaration_non_strict(decl.span));
         }
     }
-}
-
-// It is a Syntax Error if any element of the LexicallyDeclaredNames of
-// StatementList also occurs in the VarDeclaredNames of StatementList.
-pub fn check_variable_declarator_redeclaration(
-    decl: &VariableDeclarator,
-    ctx: &SemanticBuilder<'_>,
-) {
-    let AstKind::VariableDeclaration(declaration) = ctx.ancestry().parent_kind() else {
-        unreachable!();
-    };
-    if declaration.kind != VariableDeclarationKind::Var {
-        return;
-    }
-
-    let scope_flags = ctx.current_scope_flags();
-    // `function a() {}; var a;` and `function b() { function a() {}; var a; }` are valid
-    // in script mode, but in module mode at the top level, function declarations are
-    // lexically scoped, so `function a() {}; var a;` is a redeclaration error.
-    if scope_flags.intersects(ScopeFlags::Top | ScopeFlags::Function)
-        && !(ctx.source_type.is_module() && scope_flags.is_top())
-    {
-        return;
-    }
-
-    decl.id.bound_names(&mut |ident| {
-        let redeclarations = ctx.scoping.symbol_redeclarations(ident.symbol_id());
-        let Some(rd) = redeclarations.iter().nth_back(1) else { return };
-
-        // `{ function f() {}; var f; }` is invalid in both strict and non-strict mode.
-        // In module mode at the top level, `function f() {}; var f;` is also invalid.
-        if rd.flags.is_function() {
-            ctx.error(diagnostics::redeclaration(&ident.name, rd.span, decl.span));
-        }
-    });
 }
 
 /// Check for Annex B `if (foo) function a() {} else function b() {}`
@@ -682,10 +677,32 @@ fn check_redeclared_function(
         return;
     }
 
-    // The current declaration is the last entry; `prev` is the one before it.
-    // The list always has 2+ entries here (see `check_function_redeclaration`), so a previous declaration exists.
-    debug_assert!(redeclarations.len() >= 2);
-    let prev = &redeclarations[redeclarations.len() - 2];
+    let previous_declarations = &redeclarations[..redeclarations.len() - 1];
+    // A function directly in an `if` clause is in its own implicit block.
+    // It must not hide a `var` hoisted through the surrounding block.
+    if previous_declarations
+        .last()
+        .is_some_and(|rd| rd.flags.contains(SymbolFlags::IfStatementFunction))
+        && let Some(&hoisted) = ctx.hoisting_variables.get(&(ctx.current_scope_id, id.name))
+        && ctx.scoping.symbol_flags(hoisted).is_function_scoped_declaration()
+    {
+        let span = ctx
+            .scoping
+            .symbol_redeclarations(hoisted)
+            .iter()
+            .rev()
+            .find(|rd| rd.flags.is_function_scoped_declaration())
+            .map_or_else(|| ctx.scoping.symbol_span(hoisted), |rd| rd.span);
+        ctx.error(diagnostics::redeclaration(&id.name, span, id.span));
+        return;
+    }
+    let Some(prev) = previous_declarations
+        .iter()
+        .rev()
+        .find(|rd| !rd.flags.contains(SymbolFlags::IfStatementFunction))
+    else {
+        return;
+    };
 
     // Already checked in `check_redeclaration`, because it is also not allowed in TypeScript.
     // `let a; function a() {}` is invalid in both strict and non-strict mode.
@@ -720,7 +737,6 @@ fn check_redeclared_function(
             if ctx.source_type.is_typescript() {
                 return;
             }
-            let previous_declarations = &redeclarations[..redeclarations.len() - 1];
             let Some(culprit) = previous_declarations
                 .iter()
                 .find(|decl| decl.flags.contains(SymbolFlags::AsyncOrGeneratorFunction))
@@ -1069,15 +1085,15 @@ pub fn check_super(sup: &Super, ctx: &SemanticBuilder<'_>) {
                 //
                 // Illegal:
                 // * `class C { [super.foo] = 1 }`
-                // * `class C { @super.foo method() {} }`
+                // * `class C { @(super.foo) method() {} }`
                 // * `class C extends super.foo {}`
                 //
                 // Legal:
                 // * `class Outer { method() { class Inner { [super.foo] = 1 } } }`
-                // * `class Outer { method() { class Inner { @super.foo method() {} } } }`
+                // * `class Outer { method() { class Inner { @(super.foo) method() {} } } }`
                 // * `class Outer { method() { class Inner extends super.foo {} } }`
                 // * `obj = { method() { class Inner { [super.foo] = 1 } } }`
-                // * `obj = { method() { class Inner { @super.foo method() {} } } }`
+                // * `obj = { method() { class Inner { @(super.foo) method() {} } } }`
                 // * `obj = { method() { class Inner extends super.foo {} } }`
                 //
                 // So continue searching up the scope tree.
@@ -1130,28 +1146,21 @@ pub fn check_super(sup: &Super, ctx: &SemanticBuilder<'_>) {
         let func_address = func_kinds.next().unwrap().address();
 
         match func_kinds.next().unwrap() {
-            AstKind::ObjectProperty(prop) => {
-                // Function's parent is an `ObjectProperty`.
-                // Check the function is a method/getter/setter, not a normal property.
+            AstKind::ObjectMethodProperty(prop) => {
+                // Function's parent is an `ObjectMethodProperty` representing a method/getter/setter.
+                // Check the function is the value of the property, not computed key.
                 // Valid: `obj = { method() { super.foo } }`
-                // Invalid: `obj = { x: function() { super.foo } }`
-                let is_method_or_getter_or_setter = prop.method || prop.kind != PropertyKind::Init;
-                if is_method_or_getter_or_setter {
-                    // Function's parent is an `ObjectProperty` representing a method/getter/setter.
-                    // Check the function is the value of the property, not computed key.
-                    // Valid: `obj = { method() { super.foo } }`
-                    // Invalid: `obj = { [ function() { super.foo } ]() {} }`
-                    if func_address == prop.value.address() {
-                        // `super.foo` is legal here, `super()` is not.
-                        // > PropertyDefinition : MethodDefinition
-                        // > * It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
-                        if super_call_span.is_some() {
-                            break;
-                        }
-                        return;
+                // Invalid: `obj = { [ function() { super.foo } ]() {} }`
+                if func_address == prop.value.address() {
+                    // `super.foo` is legal here, `super()` is not.
+                    // > PropertyDefinition : MethodDefinition
+                    // > * It is a Syntax Error if HasDirectSuper of MethodDefinition is true.
+                    if super_call_span.is_some() {
+                        break;
                     }
+                    return;
                 }
-                // Function is value of a normal property, or computed key - illegal
+                // Function is computed key - illegal
                 break;
             }
             AstKind::MethodDefinition(method) => {
@@ -1194,6 +1203,7 @@ pub fn check_super(sup: &Super, ctx: &SemanticBuilder<'_>) {
                 break;
             }
             // Function is not a class or object method/getter/setter/constructor - illegal.
+            // Invalid: `obj = { x: function() { super.foo } }`
             // > * It is a Syntax Error if FunctionBody Contains SuperProperty is true.
             _ => break,
         }
@@ -1235,20 +1245,16 @@ pub fn check_object_expression(obj_expr: &ObjectExpression, ctx: &SemanticBuilde
 
     let mut prev_proto: Option<Span> = None;
     for prop in &obj_expr.properties {
-        if let ObjectPropertyKind::ObjectProperty(obj_prop) = prop {
-            // Skip if not a property definition production:
-            // PropertyDefinition : PropertyName : AssignmentExpression
-            if obj_prop.kind != PropertyKind::Init || obj_prop.method {
-                continue;
+        // Only check the property definition production:
+        // PropertyDefinition : PropertyName : AssignmentExpression
+        if let ObjectPropertyKind::ObjectProperty(_) = prop
+            && let Some((prop_name, span)) = prop.prop_name()
+            && prop_name == "__proto__"
+        {
+            if let Some(prev_span) = prev_proto {
+                ctx.error(diagnostics::redeclaration("__proto__", prev_span, span));
             }
-            if let Some((prop_name, span)) = prop.prop_name()
-                && prop_name == "__proto__"
-            {
-                if let Some(prev_span) = prev_proto {
-                    ctx.error(diagnostics::redeclaration("__proto__", prev_span, span));
-                }
-                prev_proto = Some(span);
-            }
+            prev_proto = Some(span);
         }
     }
 }

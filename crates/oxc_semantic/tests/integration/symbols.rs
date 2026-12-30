@@ -1,6 +1,26 @@
 use oxc_semantic::{Reference, ReferenceFlags, SymbolFlags};
+use oxc_span::SourceType;
 
 use crate::util::SemanticTester;
+
+#[test]
+fn test_catch_var_bindings_survive_clone() {
+    let tester =
+        SemanticTester::js("let other; try {} catch (e) { var e; } try {} catch (e) { var e; }");
+    let semantic = tester.build();
+    let cloned = semantic.scoping().clone_in_with_semantic_ids_with_another_arena();
+    let mut pairs = semantic.scoping().catch_var_bindings().collect::<Vec<_>>();
+    pairs.sort_unstable();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].1, pairs[1].1);
+    for scoping in [semantic.scoping(), &cloned] {
+        let mut actual = scoping.catch_var_bindings().collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, pairs);
+        let other = scoping.get_binding(scoping.root_scope_id(), "other".into()).unwrap();
+        assert_eq!(scoping.catch_var_binding(other), None);
+    }
+}
 
 fn assert_root_and_single_local_reference_counts(
     tester: &SemanticTester<'_>,
@@ -36,6 +56,7 @@ fn test_delete_member_write_target() {
         "delete a?.b.c",
         "delete a.b?.c",
         "delete (a.b)",
+        "delete (mark(), a)?.b",
     ] {
         let source = format!("const a = {{}}; {code};");
         let source: &'static str = Box::leak(source.into_boxed_str());
@@ -48,12 +69,91 @@ fn test_delete_member_write_target() {
         assert_eq!(flags, vec![ReferenceFlags::Read | ReferenceFlags::MemberWriteTarget], "{code}");
     }
 
+    SemanticTester::js("let mark; delete (mark(), null)?.x; delete (void mark())?.x;")
+        .has_some_symbol("mark")
+        .has_number_of_references_where(2, |reference| reference.flags() == ReferenceFlags::Read)
+        .test();
+
     // Bare `delete` is not a property modification.
     SemanticTester::js("let x; delete x;")
         .with_script(true)
         .has_some_symbol("x")
         .has_number_of_references_where(0, |reference| reference.flags().is_member_write_target())
         .test();
+}
+
+#[test]
+fn test_type_assertion_reference_flags() {
+    for (annotation, type_references) in [
+        ("any", &[][..]),
+        ("T", &["T"][..]),
+        ("T[]", &["T"][..]),
+        ("Box<T>", &["Box", "T"][..]),
+        ("typeof typeValue", &["typeValue"][..]),
+    ] {
+        for (expression, expected_flags) in [
+            (format!("[<{annotation}>value] = []"), ReferenceFlags::Write),
+            (format!("({{ key: <{annotation}>value }} = {{}})"), ReferenceFlags::Write),
+            (format!("(<{annotation}>value) += 1"), ReferenceFlags::read_write()),
+            (format!("(<{annotation}>value)++"), ReferenceFlags::read_write()),
+            (format!("for (<{annotation}>value of []) {{}}"), ReferenceFlags::Write),
+            (
+                format!("(<{annotation}>value).key = 1"),
+                ReferenceFlags::Read | ReferenceFlags::MemberWriteTarget,
+            ),
+            (format!("<{annotation}>value"), ReferenceFlags::Read),
+            (format!("[other = <{annotation}>value] = []"), ReferenceFlags::Read),
+            (format!("({{ [<{annotation}>value]: other }} = {{}})"), ReferenceFlags::Read),
+        ] {
+            let source = format!(
+                "type T = any; type Box<V> = V; let typeValue, value, other; {expression};"
+            );
+            let tester = SemanticTester::new(&source, SourceType::ts());
+            let semantic = tester.build();
+            let scoping = semantic.scoping();
+            for (name, expected) in std::iter::once(("value", expected_flags))
+                .chain(type_references.iter().map(|&name| (name, ReferenceFlags::Type)))
+            {
+                let symbol = scoping.get_root_binding(name.into()).unwrap();
+                let flags: Vec<_> =
+                    scoping.get_resolved_references(symbol).map(Reference::flags).collect();
+                assert_eq!(flags, vec![expected], "{source}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_strict_type_assertion_assignments() {
+    for name in ["eval", "arguments"] {
+        for annotation in ["any", "T", "T[]", "typeof eval"] {
+            for (expression, is_write) in [
+                (format!("[<{annotation}>{name}] = []"), true),
+                (format!("({{ value: <{annotation}>{name} }} = {{}})"), true),
+                (format!("[...<{annotation}>{name}] = []"), true),
+                (format!("[(<{annotation}>{name}) = value] = []"), true),
+                (format!("[<{annotation}><{annotation}>{name}] = []"), true),
+                (format!("for (<{annotation}>{name} of []) {{}}"), true),
+                (format!("(<{annotation}>{name})++"), true),
+                (format!("<{annotation}>{name}"), false),
+                (format!("[value = <{annotation}>{name}] = []"), false),
+                (format!("({{ [<{annotation}>{name}]: value }} = {{}})"), false),
+                (format!("(<{annotation}>{name}).prop = 1"), false),
+                (format!("[<{annotation}>{name}.prop] = []"), false),
+            ] {
+                let source = format!("\"use strict\"; type T = any; let value; {expression};");
+                let tester = SemanticTester::new(&source, SourceType::ts()).with_script(true);
+                let result = tester.build_with_errors();
+                let messages: Vec<_> = result.diagnostics.iter().map(ToString::to_string).collect();
+                let expected = if is_write {
+                    vec![format!("Cannot assign to '{name}' in strict mode")]
+                } else {
+                    vec![]
+                };
+                assert_eq!(messages, expected, "{source}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -91,12 +191,182 @@ fn test_function_expressions() {
 }
 
 #[test]
+fn test_function_overload_signature_flags() {
+    let tester =
+        SemanticTester::ts("function f(x: string): string; function f(x: string) { return x; }");
+    let mut scoping = tester.build().into_scoping();
+    let f = scoping.get_root_binding("f".into()).unwrap();
+    let declarations = scoping.symbol_redeclarations(f);
+    assert!(declarations[0].flags.contains(SymbolFlags::FunctionOverloadSignature));
+    assert!(!declarations[1].flags.contains(SymbolFlags::FunctionOverloadSignature));
+    assert!(scoping.symbol_flags(f).contains(SymbolFlags::FunctionOverloadSignature));
+
+    scoping.delete_typescript_bindings();
+    assert_eq!(scoping.symbol_flags(f), SymbolFlags::Function);
+}
+
+#[test]
+fn test_runtime_declarations_of_merged_symbols() {
+    let tester = SemanticTester::ts(
+        "function f(x: string): string;
+         function f(x: string) { return x; }
+         interface Service {}
+         declare const Service: Service;
+         import type T = require('types');
+         import V = require('values');",
+    );
+    let semantic = tester.build();
+    let scoping = semantic.scoping();
+    let f = scoping.get_root_binding("f".into()).unwrap();
+    let declarations = scoping.symbol_redeclarations(f);
+    assert!(!declarations[0].flags.is_runtime_declaration());
+    assert!(declarations[1].flags.is_runtime_declaration());
+    assert!(scoping.has_runtime_declaration(f));
+
+    let service = scoping.get_root_binding("Service".into()).unwrap();
+    assert!(!scoping.has_runtime_declaration(service));
+    assert!(!scoping.has_runtime_declaration(scoping.get_root_binding("T".into()).unwrap()));
+    assert!(scoping.has_runtime_declaration(scoping.get_root_binding("V".into()).unwrap()));
+}
+
+#[test]
+fn test_delete_typescript_bindings_preserves_runtime_declarations() {
+    let tester = SemanticTester::ts(
+        "interface C {} class C {} interface C {}
+         type item = C; var item: item; var item = new C();
+         declare interface key {} const key = item;",
+    );
+    let mut scoping = tester.build().into_scoping();
+    let class = scoping.get_root_binding("C".into()).unwrap();
+    let class_span = scoping.symbol_redeclarations(class)[1].span;
+    let class_node = scoping.symbol_redeclarations(class)[1].declaration;
+    let item = scoping.get_root_binding("item".into()).unwrap();
+    let key = scoping.get_root_binding("key".into()).unwrap();
+
+    scoping.delete_typescript_bindings();
+
+    assert_eq!(scoping.get_root_binding("C".into()), Some(class));
+    assert_eq!(scoping.symbol_flags(class), SymbolFlags::Class);
+    assert_eq!(scoping.symbol_span(class), class_span);
+    assert_eq!(scoping.symbol_declaration(class), class_node);
+    assert!(scoping.symbol_redeclarations(class).is_empty());
+    assert_eq!(scoping.get_resolved_reference_ids(class).len(), 1);
+    assert_eq!(scoping.symbol_redeclarations(item).len(), 2);
+    assert_eq!(scoping.symbol_flags(item), SymbolFlags::FunctionScopedVariable);
+    assert_eq!(scoping.get_root_binding("key".into()), Some(key));
+    assert!(scoping.symbol_flags(key).is_const_variable());
+    assert!(!scoping.symbol_flags(key).is_ambient());
+}
+
+#[test]
+fn test_delete_typescript_bindings_rebinds_ambient_references() {
+    let tester = SemanticTester::ts(
+        "const x = 1;
+         declare const global: number;
+         type T = typeof global;
+         namespace N {
+             declare const x: number;
+             export const y = x + global;
+         }",
+    );
+    let mut scoping = tester.build().into_scoping();
+    let x = scoping.get_root_binding("x".into()).unwrap();
+    let global = scoping.get_root_binding("global".into()).unwrap();
+    let inner = scoping.symbol_ids().find(|&id| id != x && scoping.symbol_name(id) == "x").unwrap();
+    let read = scoping.get_resolved_reference_ids(inner)[0];
+
+    scoping.delete_typescript_bindings();
+
+    assert!(!scoping.scope_has_binding(scoping.symbol_scope_id(inner), "x".into()));
+    assert!(scoping.symbol_is_unused(inner));
+    assert_eq!(scoping.get_resolved_reference_ids(x), &[read]);
+    assert_eq!(scoping.get_reference(read).symbol_id(), Some(x));
+    assert!(scoping.get_root_binding("global".into()).is_none());
+    assert!(scoping.symbol_is_unused(global));
+    let globals = scoping.root_unresolved_references().get("global").unwrap();
+    assert_eq!(globals.len(), 1);
+    assert_eq!(scoping.get_reference(globals[0]).symbol_id(), None);
+}
+
+#[test]
 fn test_var_simple() {
     SemanticTester::js("let x; { let y; }")
         .has_some_symbol("x")
         .intersects_flags(SymbolFlags::Variable)
         .contains_flags(SymbolFlags::BlockScopedVariable)
         .test();
+}
+
+#[test]
+fn test_hoisted_var_does_not_reuse_block_type_binding() {
+    for source in [
+        "function f() { { type X = string; var X = 1; type Y = X; X; } X; }",
+        "function f() { { interface X {} var X = 1; type Y = X; X; } X; }",
+        "function f() { { type X = string; { var X = 1; } type Y = X; X; } X; }",
+        "function f() { { var X = 1; interface X {} type Y = X; X; } X; }",
+        "function f() { { var X = 1; type X = string; type Y = X; X; } X; }",
+        "function f() { { { var X = 1; } interface X {} type Y = X; X; } X; }",
+        "function f() { { var X = 1; interface X {} var X = 2; type Y = X; X; } X; }",
+        "function f() { switch (0) { case 0: var X = 1; interface X {} case 1: interface X {} type Y = X; X; } X; }",
+    ] {
+        let tester = SemanticTester::ts(source);
+        let semantic = tester.build();
+        let scoping = semantic.scoping();
+        let symbols = scoping
+            .symbol_ids()
+            .filter(|&symbol| scoping.symbol_name(symbol) == "X")
+            .collect::<Vec<_>>();
+        assert_eq!(symbols.len(), 2, "{source}");
+        let value_symbol = symbols
+            .iter()
+            .copied()
+            .find(|&symbol| scoping.symbol_flags(symbol).is_function_scoped_declaration())
+            .unwrap();
+        let type_symbol = symbols.into_iter().find(|&symbol| symbol != value_symbol).unwrap();
+        assert_ne!(scoping.symbol_scope_id(value_symbol), scoping.symbol_scope_id(type_symbol));
+        assert!(!scoping.symbol_flags(value_symbol).is_type(), "{source}");
+        assert_eq!(scoping.get_resolved_references(value_symbol).count(), 2, "{source}");
+        assert_eq!(scoping.get_resolved_references(type_symbol).count(), 1, "{source}");
+        assert!(scoping.get_resolved_references(value_symbol).all(Reference::is_read));
+        assert!(scoping.get_resolved_references(type_symbol).all(Reference::is_type));
+        assert!(!scoping.root_unresolved_references().contains_key("X"));
+    }
+}
+
+#[test]
+fn test_block_interface_is_not_visible_outside_of_hoisted_var() {
+    let tester = SemanticTester::ts(
+        "switch (0) { case 0: var I = 0; interface I {} case 1: interface I {} } type Outer = I;",
+    );
+    let semantic = tester.build();
+    let scoping = semantic.scoping();
+    // `Outer` cannot use the hoisted value `I` as a type, and the interface is out of scope.
+    assert!(scoping.root_unresolved_references().contains_key("I"));
+}
+
+#[test]
+fn test_lexical_redeclaration_of_hoisted_var_next_to_block_type_binding() {
+    for source in [
+        "function f() { { var X; interface X {} let X; } }",
+        "function f() { { var X; type X = string; const X = 1; } }",
+        "function f() { { var X; interface X {} class X {} } }",
+        "function f() { { interface X {} var X; let X; } }",
+        "function f() { type X = number; { var X; interface X {} let X; } }",
+    ] {
+        SemanticTester::ts(source).has_error("Identifier `X` has already been declared");
+    }
+}
+
+#[test]
+fn test_block_type_binding_ignores_outer_type_merged_with_hoisted_var() {
+    for source in [
+        "function f() { type X = number; { interface X { a: number } var X = 0; interface X { b: number } const value: X = { a: 1, b: 2 }; } }",
+        "function f() { type X = number; { var X = 0; interface X {} } }",
+        "function f() { type X = number; { var X = 0; type X = string; } }",
+        "function f() { interface X {} { var X = 0; type X = string; } }",
+    ] {
+        SemanticTester::ts(source).build();
+    }
 }
 
 #[test]
@@ -599,6 +869,50 @@ fn test_function_var_redeclaration_in_module() {
     // Both orderings should produce a redeclaration error in module mode
     SemanticTester::js("function a() {} var a = ''").has_error("already been declared");
     SemanticTester::js("var a = ''; function a() {}").has_error("already been declared");
+    SemanticTester::js("function a() {} { var a; }").has_error("already been declared");
+    SemanticTester::js("function f() { { function a() {} var a; } }")
+        .has_error("already been declared");
+    SemanticTester::js("class C { static { { function a() {} var a; } } }")
+        .has_error("already been declared");
+
+    SemanticTester::js("class C { static { function a() {} var a; } }").build();
+    SemanticTester::js("class C { static { function a() {} { var a; } } }").build();
+    SemanticTester::js("function f() { function a() {} for (var a of xs) {} }").build();
+    SemanticTester::js("{ function a() {} { var a; } }")
+        .with_script(true)
+        .has_error("already been declared");
+    SemanticTester::js("function a() {} { var a; }").with_script(true).build();
+    SemanticTester::js("{ if (ok) function a() {} var a; }").with_script(true).build();
+    SemanticTester::js("function f(a) { { if (ok) ; else function a() {} var a; } }")
+        .with_script(true)
+        .build();
+    SemanticTester::js("{ function a() {} if (ok) function a() {} var a; }")
+        .with_script(true)
+        .has_error("already been declared");
+    SemanticTester::js("function f(a) { { if (ok) function a() {} var a; function a() {} } }")
+        .with_script(true)
+        .has_error("already been declared");
+    SemanticTester::js("{ function a() {} try {} catch (a) { var a; } }")
+        .has_error("already been declared");
+    SemanticTester::js("function f() { function a() {} try {} catch (a) { var a; } }").build();
+    SemanticTester::js(
+        "{ if (ok) function a() {} async function a() {} try {} catch (a) { var a; } }",
+    )
+    .with_script(true)
+    .has_error("already been declared");
+    SemanticTester::js("try {} catch ({a}) { if (ok) function a() {} var a; }")
+        .with_script(true)
+        .has_error("already been declared");
+}
+
+#[test]
+fn test_enum_member_redeclaration_with_lone_surrogate() {
+    // Enum member symbols store UTF-8 names, so the checker compares these names itself.
+    SemanticTester::ts(r#"enum A { "\uD800" = 1, "\uD800" = 2 }"#)
+        .has_error("Identifier `\\ud800` has already been declared");
+    SemanticTester::ts(r#"enum B { ["\uDC00"] = 1, [`\uDC00`] = 2 }"#)
+        .has_error("Identifier `\\udc00` has already been declared");
+    SemanticTester::ts(r#"enum C { "\uD800" = 1, "\uDC00" = 2, "\uFFFD" = 3 }"#).build();
 }
 
 // https://github.com/oxc-project/oxc/issues/15961

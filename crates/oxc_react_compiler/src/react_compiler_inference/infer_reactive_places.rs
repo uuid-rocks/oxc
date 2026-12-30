@@ -10,30 +10,33 @@
 //! A place is reactive if it derives from any source of reactivity:
 //! 1. Props (component parameters may change between renders)
 //! 2. Hooks (can access state or context)
-//! 3. `use` operator (can access context)
+//! 3. `use` operator and callbacks containing hooks or `use` (can access context)
 //! 4. Tagged templates (calls may produce a new result with stable operands)
 //! 5. Mutation with reactive operands
 //! 6. Conditional assignment based on reactive control flow
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_index::IndexVec;
-use rustc_hash::FxHashMap;
 
-use crate::diagnostics;
-use crate::react_compiler_hir::dominator::{
-    PostDominatorFrontiers, compute_post_dominator_frontiers,
+use crate::{
+    diagnostics,
+    react_compiler_hir::{
+        BlockId, Effect, FunctionId, HirFunction, IdentifierId, Instruction, InstructionId,
+        InstructionValue, ParamPattern, Terminal, Type,
+        dominator::{
+            PostDominatorFrontiers, compute_normal_flow_post_dominator_frontiers,
+            compute_post_dominator_frontiers,
+        },
+        environment::Environment,
+        instruction_contains_hook_or_use,
+        object_shape::HookKind,
+        visitors,
+    },
+    react_compiler_inference::infer_reactive_scope_variables::find_disjoint_mutable_values,
+    react_compiler_utils::DisjointSet,
 };
-use crate::react_compiler_hir::environment::Environment;
-use crate::react_compiler_hir::object_shape::HookKind;
-use crate::react_compiler_hir::visitors;
-use crate::react_compiler_hir::{
-    BlockId, Effect, FunctionId, HirFunction, IdentifierId, Instruction, InstructionId,
-    InstructionValue, ParamPattern, Terminal, Type,
-};
-
-use crate::react_compiler_utils::DisjointSet;
-
-use crate::react_compiler_inference::infer_reactive_scope_variables::find_disjoint_mutable_values;
 
 // =============================================================================
 // Public API
@@ -60,11 +63,32 @@ pub fn infer_reactive_places(
         reactive_map.mark_reactive(place.identifier);
     }
 
-    // Collect block IDs for iteration
-    let block_ids: Vec<BlockId> = func.body.blocks.keys().copied().collect();
+    let mut block_ids = Vec::with_capacity(func.body.blocks.len());
+    for (&block_id, block) in &func.body.blocks {
+        // Unlike the TS implementation, treat a caught value as a reactive input.
+        // A memoized callback must not retain a previous render's exception.
+        if let Terminal::Try { handler_binding: Some(binding), .. } = &block.terminal {
+            reactive_map.mark_reactive(binding.identifier);
+        }
+        block_ids.push(block_id);
+    }
 
-    let frontiers =
-        compute_post_dominator_frontiers(func, env.next_block_id().index() as u32, false)?;
+    let next_block_id = env.next_block_id().index() as u32;
+    let mut frontiers = compute_post_dominator_frontiers(func, next_block_id, false)?;
+    // Inside `try`, a store ends its block with a `MaybeThrow` whose handler edge skips
+    // the rest of the `try`, so the frontiers above stop at that `MaybeThrow` and miss
+    // the `If`/`Branch`/`Switch` that chose which store ran: a phi over the stores of
+    // a ternary or of `if`/`switch` branches would never become reactive. Also add the
+    // frontiers of normal control flow, keeping those through handler edges.
+    if func
+        .body
+        .blocks
+        .values()
+        .any(|block| matches!(block.terminal, Terminal::MaybeThrow { handler: Some(_), .. }))
+    {
+        frontiers.extend(compute_normal_flow_post_dominator_frontiers(func, next_block_id, false)?);
+    }
+    let mut throwing_blocks = ThrowingBlocks::new(func, env, &frontiers);
 
     // Track phi operand reactive flags during fixpoint.
     // In TS, isReactive() sets place.reactive as a side effect. But when a phi
@@ -75,10 +99,16 @@ pub fn infer_reactive_places(
 
     // Fixpoint iteration — compute reactive set
     loop {
+        throwing_blocks.update(func, &frontiers, &mut reactive_map);
         for block_id in &block_ids {
             let block = func.body.blocks.get(block_id).unwrap();
-            let has_reactive_control =
-                is_reactive_controlled_block(block.id, func, &frontiers, &mut reactive_map);
+            let has_reactive_control = is_reactive_controlled_block(
+                block.id,
+                func,
+                &frontiers,
+                &throwing_blocks,
+                &mut reactive_map,
+            );
 
             // Process phi nodes
             let block = func.body.blocks.get(block_id).unwrap();
@@ -102,8 +132,13 @@ pub fn infer_reactive_places(
                     reactive_map.mark_reactive(phi.place.identifier);
                 } else {
                     for (pred, _operand) in &phi.operands {
-                        if is_reactive_controlled_block(*pred, func, &frontiers, &mut reactive_map)
-                        {
+                        if is_reactive_controlled_block(
+                            *pred,
+                            func,
+                            &frontiers,
+                            &throwing_blocks,
+                            &mut reactive_map,
+                        ) {
                             reactive_map.mark_reactive(phi.place.identifier);
                             break;
                         }
@@ -129,33 +164,8 @@ pub fn infer_reactive_places(
                     has_reactive_input = has_reactive_input || reactive;
                 }
 
-                // Hooks and `use` operator are sources of reactivity
-                match value {
-                    InstructionValue::CallExpression { callee, .. } => {
-                        let callee_ty = &env.types[env.identifiers[callee.identifier].type_];
-                        if get_hook_kind_for_type(env, callee_ty)?.is_some()
-                            || is_use_operator_type(callee_ty)
-                        {
-                            has_reactive_input = true;
-                        }
-                    }
-                    InstructionValue::TaggedTemplateExpression { .. } => {
-                        // A tag may produce a new result even when its explicit operands are
-                        // stable. Proven-pure tags retain the resulting scope; other tags have it
-                        // flattened later so the call remains unconditional.
-                        has_reactive_input = true;
-                    }
-                    InstructionValue::MethodCall { property, .. } => {
-                        let property_ty = &env.types[env.identifiers[property.identifier].type_];
-                        if get_hook_kind_for_type(env, property_ty)?.is_some()
-                            || is_use_operator_type(property_ty)
-                        {
-                            has_reactive_input = true;
-                        }
-                    }
-                    _ => {}
-                }
-
+                // A callback can be created in a different scope from the call that runs it.
+                let has_reactive_input = has_reactive_input || is_reactive_source(value, env)?;
                 if has_reactive_input {
                     // Mark lvalues reactive (unless stable)
                     for lvalue in visitors::each_instruction_lvalue(instr) {
@@ -351,43 +361,153 @@ impl StableSidemap {
 // Control dominators (ported from ControlDominators.ts)
 // =============================================================================
 
+/// Returns whether a reactive value decides if `block_id` runs: a block in its
+/// post-dominator frontier ends in an `If`/`Branch`/`Switch` with a reactive test, or may
+/// throw to a `catch` and is decided by a reactive value (see [`ThrowingBlocks`]).
+///
+/// Unlike the TS implementation, this follows the frontiers of the controlling blocks
+/// too: in `if (prop) { x = 1; if (FLAG) return; }`, the store's block is decided by
+/// `FLAG` only directly, but `if (FLAG)` itself runs only when `prop` is truthy.
 fn is_reactive_controlled_block(
     block_id: BlockId,
     func: &HirFunction,
     frontiers: &PostDominatorFrontiers,
+    throwing_blocks: &ThrowingBlocks,
     reactive_map: &mut ReactivityMap,
 ) -> bool {
-    for frontier_block_id in frontiers.iter(block_id) {
-        let control_block = func.body.blocks.get(&frontier_block_id).unwrap();
-        match &control_block.terminal {
-            Terminal::If { test, .. } | Terminal::Branch { test, .. } => {
-                if reactive_map.is_reactive(test.identifier) {
-                    return true;
-                }
+    let mut visited = FxHashSet::default();
+    let mut worklist = vec![block_id];
+    while let Some(block_id) = worklist.pop() {
+        for control_block_id in frontiers.iter(block_id) {
+            if !visited.insert(control_block_id) {
+                continue;
             }
-            Terminal::Switch { test, cases, .. } => {
-                if reactive_map.is_reactive(test.identifier) {
-                    return true;
-                }
-                for case in cases {
-                    if let Some(ref case_test) = case.test
-                        && reactive_map.is_reactive(case_test.identifier)
-                    {
-                        return true;
-                    }
-                }
+            if has_reactive_test(control_block_id, func, reactive_map)
+                || throwing_blocks.reactive.contains(&control_block_id)
+            {
+                return true;
             }
-            _ => {}
+            worklist.push(control_block_id);
         }
     }
     false
+}
+
+/// Returns whether the block ends in an `If`/`Branch`/`Switch` with a reactive test.
+fn has_reactive_test(
+    block_id: BlockId,
+    func: &HirFunction,
+    reactive_map: &mut ReactivityMap,
+) -> bool {
+    let control_block = func.body.blocks.get(&block_id).unwrap();
+    match &control_block.terminal {
+        Terminal::If { test, .. } | Terminal::Branch { test, .. } => {
+            reactive_map.is_reactive(test.identifier)
+        }
+        Terminal::Switch { test, cases, .. } => {
+            reactive_map.is_reactive(test.identifier)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(|test| reactive_map.is_reactive(test.identifier))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The blocks that may throw to a `catch` (end in a `MaybeThrow` with a handler), and
+/// which of them a reactive value decides.
+///
+/// Such a block decides whether the rest of the `try` runs or the `catch` does, so it
+/// controls the blocks whose frontier contains it, like a branch. Whether it throws
+/// depends on the values it reads, and on whether it runs at all, which the blocks in
+/// its own frontier decide.
+struct ThrowingBlocks {
+    /// The values each block reads.
+    operands: FxHashMap<BlockId, Vec<IdentifierId>>,
+    /// For each block, the blocks whose frontier contains it.
+    dependents: FxHashMap<BlockId, Vec<BlockId>>,
+    /// The blocks a reactive value decides, as of the last [`Self::update`].
+    reactive: FxHashSet<BlockId>,
+}
+
+impl ThrowingBlocks {
+    fn new(func: &HirFunction, env: &Environment, frontiers: &PostDominatorFrontiers) -> Self {
+        let operands: FxHashMap<BlockId, Vec<IdentifierId>> = func
+            .body
+            .blocks
+            .values()
+            .filter(|block| matches!(block.terminal, Terminal::MaybeThrow { handler: Some(_), .. }))
+            .map(|block| {
+                let operands = block
+                    .instructions
+                    .iter()
+                    .flat_map(|instr_id| {
+                        visitors::each_instruction_value_operand(
+                            &func.instructions[instr_id.index()].value,
+                            env,
+                        )
+                    })
+                    .map(|place| place.identifier)
+                    .collect();
+                (block.id, operands)
+            })
+            .collect();
+        let mut dependents: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        for &block_id in operands.keys() {
+            for control_block_id in frontiers.iter(block_id) {
+                if operands.contains_key(&control_block_id) {
+                    dependents.entry(control_block_id).or_default().push(block_id);
+                }
+            }
+        }
+        Self { operands, dependents, reactive: FxHashSet::default() }
+    }
+
+    /// Adds the blocks that read a reactive value or run under a reactive branch, and
+    /// the blocks they control in turn.
+    ///
+    /// Reactivity only grows, so the set only grows. It can lag behind values marked
+    /// reactive later in the same fixpoint iteration; those marks force another
+    /// iteration, which calls this again.
+    fn update(
+        &mut self,
+        func: &HirFunction,
+        frontiers: &PostDominatorFrontiers,
+        reactive_map: &mut ReactivityMap,
+    ) {
+        let mut worklist = Vec::new();
+        for (&block_id, operands) in &self.operands {
+            if !self.reactive.contains(&block_id)
+                && (operands.iter().any(|&id| reactive_map.is_reactive(id))
+                    || frontiers.iter(block_id).any(|control_block_id| {
+                        has_reactive_test(control_block_id, func, reactive_map)
+                    }))
+            {
+                self.reactive.insert(block_id);
+                worklist.push(block_id);
+            }
+        }
+        while let Some(block_id) = worklist.pop() {
+            for &dependent in self.dependents.get(&block_id).into_iter().flatten() {
+                if self.reactive.insert(dependent) {
+                    worklist.push(dependent);
+                }
+            }
+        }
+    }
 }
 
 // =============================================================================
 // Type helpers (ported from HIR.ts)
 // =============================================================================
 
-use crate::react_compiler_hir::is_use_operator_type;
+fn is_reactive_source(value: &InstructionValue, env: &Environment) -> Result<bool, OxcDiagnostic> {
+    // A tag may produce a new result even when its explicit operands are stable.
+    if matches!(value, InstructionValue::TaggedTemplateExpression { .. }) {
+        return Ok(true);
+    }
+    instruction_contains_hook_or_use(value, env)
+}
 
 fn get_hook_kind_for_type<'a>(
     env: &'a Environment,
@@ -562,7 +682,6 @@ fn apply_reactive_flags_replay(
         for instr_id in &instr_ids {
             let instr = &func.instructions[instr_id.index()];
 
-            // Compute hasReactiveInput by checking value operands
             let mut has_reactive_input = false;
             for operand in visitors::each_instruction_value_operand(&instr.value, env) {
                 if reactive_ids[operand.identifier] {
@@ -571,30 +690,8 @@ fn apply_reactive_flags_replay(
                 }
             }
 
-            // Check hooks/use
-            match &instr.value {
-                InstructionValue::CallExpression { callee, .. } => {
-                    let callee_ty = &env.types[env.identifiers[callee.identifier].type_];
-                    if get_hook_kind_for_type(env, callee_ty).ok().flatten().is_some()
-                        || is_use_operator_type(callee_ty)
-                    {
-                        has_reactive_input = true;
-                    }
-                }
-                InstructionValue::TaggedTemplateExpression { .. } => {
-                    // Mirror the fixpoint rule above when writing the final reactive flags.
-                    has_reactive_input = true;
-                }
-                InstructionValue::MethodCall { property, .. } => {
-                    let property_ty = &env.types[env.identifiers[property.identifier].type_];
-                    if get_hook_kind_for_type(env, property_ty).ok().flatten().is_some()
-                        || is_use_operator_type(property_ty)
-                    {
-                        has_reactive_input = true;
-                    }
-                }
-                _ => {}
-            }
+            let has_reactive_input =
+                has_reactive_input || is_reactive_source(&instr.value, env).unwrap_or(false);
 
             // Value operands: set reactive flag using canonical visitor
             let instr = &mut func.instructions[instr_id.index()];
@@ -642,8 +739,10 @@ fn apply_reactive_flags_replay(
                             }
                         });
                     }
-                    InstructionValue::PrefixUpdate { lvalue, .. }
-                    | InstructionValue::PostfixUpdate { lvalue, .. } => {
+                    InstructionValue::PrefixUpdateLocal { lvalue, .. }
+                    | InstructionValue::PrefixUpdateContext { lvalue, .. }
+                    | InstructionValue::PostfixUpdateLocal { lvalue, .. }
+                    | InstructionValue::PostfixUpdateContext { lvalue, .. } => {
                         let id = lvalue.identifier;
                         if !stable_sidemap.is_stable(id) && reactive_ids[id] {
                             lvalue.reactive = true;

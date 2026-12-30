@@ -58,38 +58,56 @@ impl<'a> SourceLine<'a> {
         // (`with { type: "json" }` must not count as named specifiers).
         let mut seen_from_keyword = false;
 
+        // Comments are not part of the head: a comment `Text` is neither a binding nor the source.
+        let mut inside_comment = false;
+
         let import_label = LabelId::of(JsLabels::ImportDeclaration);
         // JHPATCH: Read suppressed imports as imports that keep their position (sortImports.partitionBySideEffect)
         let suppressed_import_label = LabelId::of(JsLabels::SuppressedImportDeclaration);
+        let comment_label = LabelId::of(JsLabels::Comment);
         for idx in range.clone() {
             let element = &elements[idx];
 
-            // Special marker for `ImportDeclaration`
-            if let FormatElement::Tag(Tag::StartLabelled(id)) = element {
-                if *id == import_label {
-                    has_import = true;
-                // JHPATCH: Suppressed import line metadata (sortImports.partitionBySideEffect)
-                } else if *id == suppressed_import_label {
-                    return SourceLine::Import(
-                        range.clone(),
-                        ImportLineMetadata {
-                            source: "",
-                            is_suppressed: true,
-                            has_leading_comment: has_comment_before_import(elements, range.clone()),
-                            has_trailing_comment: has_comment_after_import(elements, range),
-                            // JHPATCH: Rewritten import metadata (sortImports.hoist, sortImports.mergeDuplicates, sortImports.splitTypeSpecifiers)
-                            moving_comments: 0,
-                            is_split: false,
-                            joins_comment_when_first: false,
-                            is_side_effect: false,
-                            is_type_import: false,
-                            has_default_specifier: false,
-                            has_namespace_specifier: false,
-                            has_named_specifier: false,
-                        },
-                    );
+            match element {
+                // Special marker for `ImportDeclaration`
+                FormatElement::Tag(Tag::StartLabelled(id)) => {
+                    if *id == import_label {
+                        has_import = true;
+                    // JHPATCH: Suppressed import line metadata (sortImports.partitionBySideEffect)
+                    } else if *id == suppressed_import_label {
+                        return SourceLine::Import(
+                            range.clone(),
+                            ImportLineMetadata {
+                                source: "",
+                                is_suppressed: true,
+                                has_leading_comment: has_comment_before_import(
+                                    elements,
+                                    range.clone(),
+                                ),
+                                has_trailing_comment: has_comment_after_import(elements, range),
+                                // JHPATCH: Rewritten import metadata (sortImports.hoist, sortImports.mergeDuplicates, sortImports.splitTypeSpecifiers)
+                                moving_comments: 0,
+                                is_split: false,
+                                joins_comment_when_first: false,
+                                is_side_effect: false,
+                                is_type_import: false,
+                                has_default_specifier: false,
+                                has_namespace_specifier: false,
+                                has_named_specifier: false,
+                            },
+                        );
+                    } else if *id == comment_label {
+                        inside_comment = true;
+                    }
+                    continue;
                 }
-                continue;
+                // A comment does not nest, so its `EndLabelled` comes before the import's
+                FormatElement::Tag(Tag::EndLabelled) if inside_comment => {
+                    inside_comment = false;
+                    continue;
+                }
+                _ if inside_comment => continue,
+                _ => {}
             }
             if !has_import {
                 continue;
@@ -97,7 +115,7 @@ impl<'a> SourceLine<'a> {
 
             // Everything before the `import` keyword (e.g. leading comments) is not the head.
             if !seen_import_keyword {
-                if matches!(element, FormatElement::Token { text: "import" }) {
+                if matches!(element, FormatElement::Token { text } if text.as_str() == "import") {
                     seen_import_keyword = true;
                     expect_type_keyword = true;
                 }
@@ -107,7 +125,7 @@ impl<'a> SourceLine<'a> {
             match element {
                 FormatElement::Token { text } => {
                     if !seen_from_keyword {
-                        match *text {
+                        match text.as_str() {
                             "type" if expect_type_keyword => is_type_import = true,
                             "*" => has_namespace_specifier = true,
                             "{" => has_named_specifier = true,
@@ -122,7 +140,7 @@ impl<'a> SourceLine<'a> {
                 }
                 FormatElement::Text { text, .. } => {
                     if source.is_none() {
-                        source = Some(text);
+                        source = Some(text.as_str());
                         // The first `Text` after `from` is the source;
                         // nothing after it (import attributes, trailing comments) affects the metadata.
                         if seen_from_keyword {

@@ -1,7 +1,5 @@
 use std::path::Path;
 
-#[cfg(feature = "napi")]
-use serde::Serialize;
 use serde_json::Value;
 
 use oxc_formatter_core::LineWidth;
@@ -10,8 +8,7 @@ use super::super::oxfmtrc::{
     ArrowParensConfig, AstroCompressHtmlConfig, AstroConfig, AstroUserConfig,
     EmbeddedLanguageFormattingConfig, EndOfLineConfig, FormatConfig,
     HtmlWhitespaceSensitivityConfig, ObjectWrapConfig, OperatorPositionConfig, ProseWrapConfig,
-    QuotePropsConfig, SortTailwindcssUserConfig, SvelteConfig, SvelteUserConfig,
-    TrailingCommaConfig,
+    QuotePropsConfig, SvelteConfig, SvelteUserConfig, TrailingCommaConfig,
 };
 #[cfg(feature = "napi")]
 use super::super::support::PrettierLanguage;
@@ -172,11 +169,6 @@ pub fn inject_parser(opts: &mut Value, parser_name: &str) {
     as_object_mut(opts).insert("parser".to_string(), Value::String(parser_name.to_string()));
 }
 
-/// Inject `printWidth` key, overriding the configured one.
-pub fn inject_print_width(opts: &mut Value, print_width: usize) {
-    as_object_mut(opts).insert("printWidth".to_string(), Value::from(print_width));
-}
-
 /// Inject `filepath` key.
 ///
 /// Some plugins (Tailwind sorter, etc.) depend on it.
@@ -194,8 +186,7 @@ pub fn inject_filepath(opts: &mut Value, path: &Path) {
 ///
 /// See: <https://github.com/tailwindlabs/prettier-plugin-tailwindcss#options>
 pub fn inject_tailwind_plugin_payload(opts: &mut Value, config: &FormatConfig) {
-    let Some(tw) = config.sort_tailwindcss.clone().and_then(SortTailwindcssUserConfig::into_config)
-    else {
+    let Some(tw) = config.tailwind_config() else {
         return;
     };
     let map = as_object_mut(opts);
@@ -231,7 +222,7 @@ pub fn build_prettier_options(config: &FormatConfig, path: &Path) -> Value {
 }
 
 /// Inject the payloads of the opt-in plugins `language` may need:
-/// its own plugin, plus `mdx` which allows ```svelte / ```astro code blocks.
+/// `mdx`'s, for its ```svelte / ```astro code blocks.
 ///
 /// The single table for both whole files (`format_by_prettier`)
 /// and embedded parts through the Doc→IR fallback (`ResolvedDispatchConfig::prettier_options_for`).
@@ -241,14 +232,23 @@ pub fn inject_opt_in_plugin_payloads(
     language: PrettierLanguage,
     config: &FormatConfig,
 ) {
-    use PrettierLanguage::{Astro, Mdx, Svelte};
-
-    if matches!(language, Svelte | Mdx) {
+    if matches!(language, PrettierLanguage::Mdx) {
         inject_svelte_plugin_payload(opts, config);
-    }
-    if matches!(language, Astro | Mdx) {
         inject_astro_plugin_payload(opts, config);
+        inject_mdx_sort_imports_payload(opts, config);
     }
+}
+
+// JHPATCH: Sort the imports of JS in MDX (sortImports in MDX)
+/// Inject the config `prettier-plugin-mdx` sorts imports with.
+///
+/// No-ops when `sortImports` is disabled in config (activation check).
+fn inject_mdx_sort_imports_payload(opts: &mut Value, config: &FormatConfig) {
+    if !config.is_sort_imports_enabled() {
+        return;
+    }
+    let config = serde_json::to_string(config).expect("`FormatConfig` serializes");
+    as_object_mut(opts).insert("_oxfmtSortImportsConfigJson".to_string(), Value::String(config));
 }
 
 /// Inject Svelte plugin keys derived from `config.svelte`.
@@ -265,7 +265,10 @@ fn inject_svelte_plugin_payload(opts: &mut Value, config: &FormatConfig) {
     let map = as_object_mut(opts);
 
     if let Some(v) = sort_order {
-        map.insert("svelteSortOrder".to_string(), Value::from(v));
+        map.insert(
+            "svelteSortOrder".to_string(),
+            serde_json::to_value(v).expect("a choice serializes"),
+        );
     }
     if let Some(v) = allow_shorthand {
         map.insert("svelteAllowShorthand".to_string(), Value::from(v));
@@ -282,14 +285,8 @@ fn inject_svelte_plugin_payload(opts: &mut Value, config: &FormatConfig) {
 ///
 /// See: <https://github.com/withastro/prettier-plugin-astro#configuration>
 fn inject_astro_plugin_payload(opts: &mut Value, config: &FormatConfig) {
-    // JHPATCH: Destructure the astro.useProjectPlugin fields
-    let Some(AstroConfig {
-        allow_shorthand,
-        skip_frontmatter,
-        compress_html,
-        use_project_plugin: _,
-        project_plugin_dir,
-    }) = config.astro.clone().and_then(AstroUserConfig::into_config)
+    let Some(AstroConfig { allow_shorthand, skip_frontmatter, compress_html }) =
+        config.astro.clone().and_then(AstroUserConfig::into_config)
     else {
         return;
     };
@@ -311,39 +308,7 @@ fn inject_astro_plugin_payload(opts: &mut Value, config: &FormatConfig) {
             }),
         );
     }
-    // JHPATCH: Pass the project prettier-plugin-astro directory to JS (astro.useProjectPlugin)
-    if let Some(dir) = project_plugin_dir {
-        map.insert(
-            "_astroProjectPluginDir".to_string(),
-            Value::from(dir.to_string_lossy().into_owned()),
-        );
-    }
     map.insert("_useAstroPlugin".to_string(), Value::Number(1.into()));
-}
-
-/// Inject `_oxfmtPluginOptionsJson` carrying the typed [`FormatConfig`] plus
-/// the parent filepath for the embedded callback to recover.
-///
-/// `filepath` is shipped explicitly because Prettier replaces it with
-/// `dummy.{ts,tsx}` for some embedded contexts (e.g., js-in-mdx).
-///
-/// The caller gates this on capability (the Prettier parser).
-///
-/// # Panics
-///
-/// Panics if payload serialization fails;
-/// Unreachable in practice because the payload is plainly-serializable data.
-#[cfg(feature = "napi")]
-pub fn inject_oxfmt_plugin_payload(opts: &mut Value, config: &FormatConfig, path: &Path) {
-    #[derive(Serialize)]
-    struct Payload<'a> {
-        config: &'a FormatConfig,
-        filepath: &'a str,
-    }
-    let filepath = path.to_string_lossy();
-    let payload_json = serde_json::to_string(&Payload { config, filepath: &filepath })
-        .expect("oxfmt plugin payload serialization should not fail");
-    as_object_mut(opts).insert("_oxfmtPluginOptionsJson".to_string(), Value::String(payload_json));
 }
 
 // ---
@@ -522,7 +487,7 @@ mod tests_to_prettier {
     }
 
     #[test]
-    fn does_not_inject_filepath_or_plugin_options_json() {
+    fn does_not_inject_filepath_or_parser() {
         // These belong to the format step, not to_prettier
         let config = config_from(r#"{ "printWidth": 80 }"#);
         let value = to_prettier(&config);
@@ -530,35 +495,5 @@ mod tests_to_prettier {
 
         assert!(!obj.contains_key("filepath"));
         assert!(!obj.contains_key("parser"));
-        assert!(!obj.contains_key("_oxfmtPluginOptionsJson"));
-    }
-
-    #[cfg(feature = "napi")]
-    #[test]
-    fn injects_astro_project_plugin_dir_only_when_enabled() {
-        let astro_opts = |json: &str| {
-            let mut config = config_from(json);
-            config.resolve_astro_plugin_dir(Path::new("/project"));
-            let mut value = to_prettier(&config);
-            inject_opt_in_plugin_payloads(&mut value, PrettierLanguage::Astro, &config);
-            value
-        };
-
-        let value = astro_opts(r#"{ "astro": { "useProjectPlugin": true } }"#);
-        assert_eq!(
-            value.get("_astroProjectPluginDir"),
-            Some(&Value::from(Path::new("/project").to_string_lossy().into_owned()))
-        );
-        assert_eq!(value.get("_useAstroPlugin"), Some(&Value::from(1)));
-
-        for json in [
-            r#"{ "astro": true }"#,
-            r#"{ "astro": {} }"#,
-            r#"{ "astro": { "useProjectPlugin": false } }"#,
-        ] {
-            let value = astro_opts(json);
-            assert!(value.get("_astroProjectPluginDir").is_none(), "{json}");
-            assert_eq!(value.get("_useAstroPlugin"), Some(&Value::from(1)), "{json}");
-        }
     }
 }

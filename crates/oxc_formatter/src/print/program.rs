@@ -11,17 +11,21 @@ use crate::{
     ir_transform::{
         ChunkPosition, ChunkSource, HoistedImportFacts, ImportLines, sort_imports_chunk,
     },
-    print::semicolon::{OptionalSemicolon, suppressed_statement_content_end},
+    print::{
+        is_empty_block,
+        semicolon::{OptionalSemicolon, suppressed_statement_content_end},
+    },
     utils::{
         is_dropped_statement, statement_span,
         string::{FormatLiteralStringToken, StringLiteralParentKind},
+        suppressed::write_suppressed_content,
     },
     write,
 };
 
 use super::FormatWrite;
 
-impl<'a> FormatWrite<'a> for AstNode<'a, Program<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, Program<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         // BOM: JS is the exception to the entries-own-the-strip rule.
         // `format_program` is AST-in (the formatter never owns pre-parse text)
@@ -38,7 +42,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, Program<'a>> {
 
 /// A program without its envelope (BOM, trailing newline): the embedded root of [`crate::format_to_ir`],
 /// whose host owns the layout around it.
-pub struct FormatProgramBody<'a, 'b>(pub &'b AstNode<'a, Program<'a>>);
+pub struct FormatProgramBody<'a, 'b>(pub &'b AstNode<'b, 'a, Program<'a>>);
 
 impl<'a> Format<'a, JsFormatContext<'a>> for FormatProgramBody<'a, '_> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
@@ -55,7 +59,7 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatProgramBody<'a, '_> {
             [
                 program.hashbang(),
                 program.directives(),
-                FormatStatementsWithImports(program.body()),
+                FormatStatementsWithImports(&program.body()),
                 format_trailing_comments
             ]
         );
@@ -63,11 +67,11 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatProgramBody<'a, '_> {
 }
 
 pub(super) struct FormatStatementsWithImports<'a, 'b>(
-    pub &'b AstNode<'a, ArenaVec<'a, Statement<'a>>>,
+    pub &'b AstNode<'b, 'a, ArenaVec<'a, Statement<'a>>>,
 );
 
-impl<'a> Deref for FormatStatementsWithImports<'a, '_> {
-    type Target = AstNode<'a, ArenaVec<'a, Statement<'a>>>;
+impl<'a, 'b> Deref for FormatStatementsWithImports<'a, 'b> {
+    type Target = AstNode<'b, 'a, ArenaVec<'a, Statement<'a>>>;
     fn deref(&self) -> &Self::Target {
         self.0
     }
@@ -108,12 +112,13 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatStatementsWithImports<'a, '_>
             // or with `partition_by_side_effect`, as imports that keep their position.
             if import_sort_enabled
                 && matches!(stmt.as_ref(), Statement::ImportDeclaration(_))
-                && (keeps_suppressed_imports(join.fmt()) || !is_import_suppressed(stmt, join.fmt()))
+                && (keeps_suppressed_imports(join.fmt())
+                    || !is_import_suppressed(&stmt, join.fmt()))
             {
                 // JHPATCH: Only the first chunk can start the program (sortImports.hoist)
                 let position = if is_first { program_position } else { ChunkPosition::Inner };
                 let next_stmt =
-                    format_import_decls_with_sort(stmt, &mut stmts_iter, &mut join, position);
+                    format_import_decls_with_sort(&stmt, &mut stmts_iter, &mut join, position);
                 match next_stmt {
                     Some(next_stmt) => stmt = next_stmt,
                     None => break,
@@ -122,7 +127,7 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatStatementsWithImports<'a, '_>
 
             // JHPATCH: Only the first chunk can start the program (sortImports.hoist)
             is_first = false;
-            join.entry(statement_span(stmt.as_ref()), stmt);
+            join.entry(statement_span(stmt.as_ref()), &stmt);
         }
     }
 }
@@ -142,12 +147,12 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatStatementsWithImports<'a, '_>
 // This function consumes the whole run, so is unlikely to be called more than once, even in files with lots of imports.
 #[cold]
 fn format_import_decls_with_sort<'a, 'iter>(
-    stmt: &AstNode<'a, Statement<'a>>,
-    stmts_iter: &mut impl Iterator<Item = &'iter AstNode<'a, Statement<'a>>>,
+    stmt: &AstNode<'_, 'a, Statement<'a>>,
+    stmts_iter: &mut impl Iterator<Item = AstNode<'iter, 'a, Statement<'a>>>,
     join: &mut JoinNodesBuilder<'_, '_, 'a, Line>,
     // JHPATCH: Chunk position for the hoist comment rules (sortImports.hoist)
     position: ChunkPosition,
-) -> Option<&'iter AstNode<'a, Statement<'a>>> {
+) -> Option<AstNode<'iter, 'a, Statement<'a>>> {
     // Output inter-statement separator separately, so `chunk_start` points
     // to start of IR for the `ImportDeclaration` itself
     join.separator_no_entry(stmt.span());
@@ -173,11 +178,11 @@ fn format_import_decls_with_sort<'a, 'iter>(
     for stmt in stmts_iter {
         if let Statement::ImportDeclaration(decl) = stmt.as_ref() {
             // JHPATCH: Keep suppressed imports in the run (sortImports.partitionBySideEffect)
-            if !keeps_suppressed && is_import_suppressed(stmt, join.fmt()) {
+            if !keeps_suppressed && is_import_suppressed(&stmt, join.fmt()) {
                 next_stmt = Some(stmt);
                 break;
             }
-            join.entry(decl.span, stmt);
+            join.entry(decl.span, &stmt);
             // JHPATCH: Start offsets of the imports in the run, to look up rewritten imports (sortImports.hoist, sortImports.mergeDuplicates, sortImports.splitTypeSpecifiers)
             import_starts.push(decl.span.start);
             count += 1;
@@ -230,8 +235,7 @@ impl<'a> ImportLineCounter<'a> {
             hoisted_imports: f
                 .context()
                 .hoist_facts()
-                .map(|facts| facts.imports.clone())
-                .unwrap_or_default(),
+                .map_or_default(|facts| facts.imports.clone()),
             source: f.source_text().as_str(),
             comments: f.context().comments().all_comments_before(u32::MAX),
             cursor: (0, 0),
@@ -316,12 +320,12 @@ fn keeps_suppressed_imports(f: &JsFormatter<'_, '_>) -> bool {
 
 /// An `ImportDeclaration` is suppressed if it has a leading or trailing suppression comment,
 /// which causes it to be emitted verbatim and act as a partition boundary, excluding it from the sortable run.
-fn is_import_suppressed(stmt: &AstNode<'_, Statement<'_>>, f: &JsFormatter<'_, '_>) -> bool {
+fn is_import_suppressed(stmt: &AstNode<'_, '_, Statement<'_>>, f: &JsFormatter<'_, '_>) -> bool {
     f.comments()
         .is_node_suppressed(stmt.span(), || suppressed_statement_content_end(stmt.as_ref(), f))
 }
 
-impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, Directive<'a>>> {
+impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'_, 'a, ArenaVec<'a, Directive<'a>>> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
         let Some(last_directive) = self.last() else {
             // No directives, no extra new line
@@ -350,15 +354,43 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, Directive<
             .end_of_line_comments_after(last_directive.span.end)
             .last()
             .map_or(last_directive.span.end, |c| c.span.end);
-        let need_extra_empty_line = f.source_text().lines_after(check_pos) > 1;
+        // Nothing to separate when no statement follows
+        let has_statement = match last_directive.parent() {
+            AstNodes::Program(program) => !is_empty_block(&program.body),
+            AstNodes::FunctionBody(body) => !is_empty_block(&body.statements),
+            _ => true,
+        };
+        let need_extra_empty_line = has_statement && f.source_text().lines_after(check_pos) > 1;
 
-        f.join_nodes_with_hardline().entries(self);
+        let mut join = f.join_nodes_with_hardline();
+        for directive in self {
+            // Decided here like a statement (`write_suppressed_statement`), so a suppressed directive's `;` follows `semi`
+            let content_end = directive.expression.span.end;
+            join.entry(
+                directive.span,
+                &format_with(|f| {
+                    if f.comments().is_node_suppressed(directive.span, || Some(content_end)) {
+                        directive.format_leading_comments(f);
+                        write_suppressed_content(
+                            directive.span,
+                            Some(content_end),
+                            OptionalSemicolon,
+                            f,
+                        );
+                        directive.format_trailing_comments(f);
+                    } else {
+                        directive.fmt(f);
+                    }
+                }),
+            );
+        }
 
         write!(f, if need_extra_empty_line { empty_line() } else { hard_line_break() });
+        f.context_mut().comments_mut().set_comment_may_wait(false);
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, Directive<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, Directive<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         write!(
             f,
@@ -375,14 +407,15 @@ impl<'a> FormatWrite<'a> for AstNode<'a, Directive<'a>> {
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, Hashbang<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, Hashbang<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         write!(f, ["#!", text(self.value().as_str().trim_end())]);
 
-        if f.source_text().lines_after(self.span.end) > 1 {
-            write!(f, [empty_line()]);
-        } else {
-            write!(f, [hard_line_break()]);
+        // The line break separates it from what follows; alone, it ends with the code (`onclick="#!a"` stays on its line)
+        match f.source_text().lines_after(self.span.end) {
+            0 => {}
+            1 => write!(f, [hard_line_break()]),
+            _ => write!(f, [empty_line()]),
         }
     }
 }

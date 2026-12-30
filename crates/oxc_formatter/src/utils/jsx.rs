@@ -9,6 +9,7 @@ use oxc_ast::ast::*;
 
 use crate::QuoteStyle;
 use crate::formatter::Comments;
+use crate::source_text::line_breaks;
 use crate::{ast_nodes::AstNode, format_args, formatter::prelude::*, write};
 
 pub static JSX_WHITESPACE_CHARS: [u8; 4] = [b' ', b'\n', b'\t', b'\r'];
@@ -20,7 +21,7 @@ pub static JSX_WHITESPACE_CHARS: [u8; 4] = [b' ', b'\n', b'\t', b'\r'];
 /// ```text
 /// use oxc_formatter::utils::jsx::is_meaningful_jsx_text;
 ///
-/// assert_eq!(is_meaningful_jsx_text("     \t\r   "), true);
+/// assert_eq!(is_meaningful_jsx_text("     \t\r   "), false);
 /// assert_eq!(is_meaningful_jsx_text("     \n\r   "), false);
 /// assert_eq!(is_meaningful_jsx_text("  Alien   "), true);
 /// assert_eq!(is_meaningful_jsx_text("\n  Alien   "), true);
@@ -33,7 +34,7 @@ pub fn is_meaningful_jsx_text(text: &str) -> bool {
         // If there is a non-whitespace character
         if !JSX_WHITESPACE_CHARS.contains(&byte) {
             return true;
-        } else if byte == b'\n' {
+        } else if matches!(byte, b'\n' | b'\r') {
             has_newline = true;
         }
     }
@@ -106,6 +107,8 @@ impl<'a> Format<'a, JsFormatContext<'a>> for JsxRawSpace {
     }
 }
 
+/// `{" "}`: JSX's spelling of a space.
+/// `oxc_formatter_htmlish` reads it alike in Astro's `jsx` (`tree::build::is_jsx_space`), as this prints it as one: keep the two in step.
 pub fn is_whitespace_jsx_expression<'a>(
     child: &JSXExpressionContainer<'a>,
     comments: &Comments<'a>,
@@ -181,7 +184,7 @@ pub enum JsxChild<'a, 'b> {
     EmptyLine,
 
     /// Any other content that isn't a text. Should be formatted as is.
-    NonText(&'b AstNode<'a, JSXChild<'a>>),
+    NonText(AstNode<'b, 'a, JSXChild<'a>>),
 }
 
 impl PartialEq for JsxChild<'_, '_> {
@@ -200,11 +203,13 @@ impl Eq for JsxChild<'_, '_> {}
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct JsxWord<'a> {
     text: &'a str,
+    /// Where it is in the source.
+    span: Span,
 }
 
 impl<'a> JsxWord<'a> {
-    fn new(text: &'a str) -> Self {
-        Self { text }
+    fn new(text: &'a str, span: Span) -> Self {
+        Self { text, span }
     }
 
     pub(crate) fn is_single_character(&self) -> bool {
@@ -219,7 +224,14 @@ impl<'a> JsxWord<'a> {
 
 impl<'a> Format<'a, JsFormatContext<'a>> for JsxWord<'a> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
-        write!(f, [text_without_whitespace(self.text)]);
+        // As the host wrote it where it masks its syntax: its comment one word, its spaces in it
+        if let Some(pieces) = crate::print::host_markup::printed_pieces(self.span, f) {
+            for piece in pieces {
+                write!(f, [text(piece)]);
+            }
+        } else {
+            write!(f, [text_without_whitespace(self.text)]);
+        }
     }
 }
 
@@ -278,13 +290,13 @@ impl<'a> Iterator for JsxSplitChunksIterator<'a> {
 impl FusedIterator for JsxSplitChunksIterator<'_> {}
 
 pub fn jsx_split_children<'a, 'b>(
-    children: &'b AstNode<'a, ArenaVec<'a, JSXChild<'a>>>,
+    children: &'b AstNode<'b, 'a, ArenaVec<'a, JSXChild<'a>>>,
     comments: &Comments<'a>,
 ) -> Vec<JsxChild<'a, 'b>> {
     let mut builder = JsxSplitChildrenBuilder::new();
 
     for child in children {
-        match child.as_ref() {
+        match child.inner() {
             JSXChild::Text(text) => {
                 // Split the text into words
                 // Keep track if there's any leading/trailing empty line, new line or whitespace
@@ -296,12 +308,11 @@ pub fn jsx_split_children<'a, 'b>(
                 if let Some(JsxTextChunk::Whitespace(_whitespace)) = chunks.peek() {
                     match chunks.next() {
                         Some(JsxTextChunk::Whitespace(whitespace)) => {
-                            if whitespace.contains('\n') {
+                            if whitespace.contains(['\n', '\r']) {
                                 if chunks.peek().is_none() {
                                     // A text only consisting of whitespace that also contains a new line isn't considered meaningful text.
                                     // It can be entirely removed from the content without changing the semantics.
-                                    let newlines =
-                                        whitespace.bytes().filter(|b| *b == b'\n').count();
+                                    let newlines = line_breaks(whitespace).count();
 
                                     // Keep up to one blank line between tags/expressions and text.
                                     // ```javascript
@@ -331,7 +342,7 @@ pub fn jsx_split_children<'a, 'b>(
                         JsxTextChunk::Whitespace(whitespace) => {
                             // Only handle trailing whitespace. Words must always be joined by new lines
                             if chunks.peek().is_none() {
-                                if whitespace.contains('\n') {
+                                if whitespace.contains(['\n', '\r']) {
                                     builder.entry(JsxChild::Newline);
                                 } else {
                                     builder.entry(JsxChild::Whitespace);
@@ -340,7 +351,18 @@ pub fn jsx_split_children<'a, 'b>(
                         }
 
                         JsxTextChunk::Word(word) => {
-                            builder.entry(JsxChild::Word(JsxWord::new(word)));
+                            // Its offset in the value, which is its source (`JSXText` has no escapes)
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "the source's offsets are `u32`"
+                            )]
+                            let span = Span::sized(
+                                text.span.start
+                                    + (word.as_ptr() as usize - text_value.as_ptr() as usize)
+                                        as u32,
+                                word.len() as u32,
+                            );
+                            builder.entry(JsxChild::Word(JsxWord::new(word, span)));
                         }
                     }
                 }
