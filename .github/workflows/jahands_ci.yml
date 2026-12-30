@@ -82,9 +82,12 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+      # Upstream has no spell check anymore, so only the files the fork changes are checked
+      - id: files
+        run: echo "files=$(git grep -l JHPATCH | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
         with:
-          files: .
+          files: ${{ steps.files.outputs.files }} crates/sort_package_json
 
   doc:
     name: Doc
