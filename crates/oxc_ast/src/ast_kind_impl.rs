@@ -491,7 +491,12 @@ impl<'a> AstKind<'a> {
 
             Self::ObjectProperty(p) => format!(
                 "ObjectProperty({})",
-                p.key.name().unwrap_or_else(|| StaticPropertyName::from(COMPUTED))
+                p.key.name().unwrap_or_else(|| StaticPropertyName::from(COMPUTED)).display()
+            )
+            .into(),
+            Self::ObjectMethodProperty(p) => format!(
+                "ObjectMethodProperty({})",
+                p.key.name().unwrap_or_else(|| StaticPropertyName::from(COMPUTED)).display()
             )
             .into(),
             Self::ArrayAssignmentTarget(_) => "ArrayAssignmentTarget".into(),
@@ -643,6 +648,15 @@ impl<'a> AstKind<'a> {
             Self::TSImportTypeQualifiedName(_) => "TSImportTypeQualifiedName".into(),
         }
     }
+}
+
+/// A regular function or arrow function.
+#[derive(Debug, Clone, Copy)]
+pub enum FunctionKind<'a, 'b> {
+    /// A function declaration, expression, or method.
+    Function(&'b Function<'a>),
+    /// An arrow function expression.
+    Arrow(&'b ArrowFunctionExpression<'a>),
 }
 
 /// This is a subset of [`AstKind`] that represents member expressions.
@@ -885,7 +899,6 @@ mod tests {
             node_id: Cell::new(NodeId::DUMMY),
             value: 42.0,
             raw: None,
-            base: oxc_syntax::number::NumberBase::Decimal,
         };
         let num_kind = AstKind::NumericLiteral(&num_lit);
         assert!(!num_kind.has_argument_with_span(test_span));
@@ -906,7 +919,6 @@ mod tests {
             node_id: Cell::new(NodeId::DUMMY),
             value: 42.0,
             raw: None,
-            base: oxc_syntax::number::NumberBase::Decimal,
         };
         let num_kind = AstKind::NumericLiteral(&num_lit);
         assert!(!num_kind.is_callee_with_span(test_span));
@@ -919,12 +931,12 @@ mod tests {
 
     #[test]
     fn static_member_names_preserve_utf16() {
-        use crate::builder::AstBuilder;
+        use crate::builder::DummyAstBuilder;
         use oxc_allocator::Allocator;
         use oxc_str::JSStrBuilder;
 
         let allocator = Allocator::new();
-        let builder = AstBuilder::new(&allocator);
+        let builder = DummyAstBuilder::new(&allocator);
         let property_span = Span::new(4, 12);
         let cases: &[&[u16]] = &[
             &[],

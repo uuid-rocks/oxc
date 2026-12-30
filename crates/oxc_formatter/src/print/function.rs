@@ -6,23 +6,32 @@ use super::{
     FormatWrite, arrow_function_expression::FunctionCacheMode, block_statement::is_empty_block,
 };
 use crate::{
-    ast_nodes::AstNode, format_args, formatter::prelude::*, print::semicolon::OptionalSemicolon,
-    utils::statement_body::write_head_body_separator, write,
+    ast_nodes::AstNode,
+    format_args,
+    formatter::prelude::*,
+    print::semicolon::OptionalSemicolon,
+    utils::{
+        format_node_without_trailing_comments::{
+            FormatNodeWithoutTrailingComments, format_content_hiding_comments_after,
+        },
+        statement_body::{FormatBeforeOpener, write_head_body_separator},
+    },
+    write,
 };
 
-impl<'a> FormatWrite<'a> for AstNode<'a, Function<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, Function<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         FormatFunction::new(self).fmt(f);
     }
 }
 
 pub struct FormatFunction<'a, 'b> {
-    pub function: &'b AstNode<'a, Function<'a>>,
+    pub function: &'b AstNode<'b, 'a, Function<'a>>,
     pub cache_mode: FunctionCacheMode,
 }
 
-impl<'a> Deref for FormatFunction<'a, '_> {
-    type Target = AstNode<'a, Function<'a>>;
+impl<'a, 'b> Deref for FormatFunction<'a, 'b> {
+    type Target = AstNode<'b, 'a, Function<'a>>;
 
     fn deref(&self) -> &Self::Target {
         self.function
@@ -30,11 +39,11 @@ impl<'a> Deref for FormatFunction<'a, '_> {
 }
 
 impl<'a, 'b> FormatFunction<'a, 'b> {
-    pub fn new(function: &'b AstNode<'a, Function<'a>>) -> Self {
+    pub fn new(function: &'b AstNode<'b, 'a, Function<'a>>) -> Self {
         Self { function, cache_mode: FunctionCacheMode::NoCache }
     }
 
-    pub fn new_cached(function: &'b AstNode<'a, Function<'a>>) -> Self {
+    pub fn new_cached(function: &'b AstNode<'b, 'a, Function<'a>>) -> Self {
         Self { function, cache_mode: FunctionCacheMode::Cache }
     }
 
@@ -49,10 +58,19 @@ impl<'a, 'b> FormatFunction<'a, 'b> {
                     "function",
                     self.generator().then_some("*"),
                     space(),
-                    self.id(),
-                    group(&self.type_parameters()),
                 ]
             );
+            // The common case, no comment up to the `(`
+            if !f.comments().has_comment_before(self.params.span.start) {
+                return write!(f, [self.id(), group(&self.type_parameters())]);
+            }
+            // The comments before the `<` or `(` stay there, as a call's
+            if let Some(id) = &self.id() {
+                let opener = if self.type_parameters.is_some() { b'<' } else { b'(' };
+                write!(f, FormatBeforeOpener(id, opener));
+            }
+            let type_parameters = self.type_parameters();
+            write!(f, group(&type_parameters.as_ref().map(FormatNodeWithoutTrailingComments)));
         });
         FormatContentWithCacheMode::new(self.span, head, self.cache_mode).fmt(f);
 
@@ -64,9 +82,8 @@ impl<'a, 'b> FormatFunction<'a, 'b> {
             .return_type()
             .map(|return_type| {
                 let content = format_with(move |f| {
-                    let needs_space =
-                        f.context().comments().has_comment_before(return_type.span.start);
-                    write!(f, [maybe_space(needs_space), return_type]);
+                    // The ones behind it are for the body
+                    format_content_hiding_comments_after(&return_type, return_type.span.end, f);
                 });
                 FormatContentWithCacheMode::new(return_type.span, content, self.cache_mode)
             })
@@ -114,13 +131,13 @@ impl<'a> Format<'a, JsFormatContext<'a>> for FormatFunction<'a, '_> {
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, FunctionBody<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, FunctionBody<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         write_head_body_separator(self.span.start, f);
 
         let statements = self.statements();
         let directives = self.directives();
-        if is_empty_block(statements) && directives.is_empty() {
+        if is_empty_block(&statements) && directives.is_empty() {
             write!(f, ["{", format_dangling_comments(self.span).with_block_indent(), "}"]);
         } else {
             write!(f, ["{", block_indent(&format_args!(directives, statements)), "}"]);

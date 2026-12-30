@@ -60,7 +60,7 @@ pub enum Tag {
     EndEntry,
 
     /// Delay the printing of its content until the next line break
-    StartLineSuffix,
+    StartLineSuffix(LineSuffixMode),
     EndLineSuffix,
 
     /// Special semantic element marking the content with a label.
@@ -73,8 +73,35 @@ pub enum Tag {
     /// Marks the current indention as the root that [LineMode::Literal](super::LineMode::Literal)
     /// line breaks and [DedentMode::Root] dedents return to.
     /// See [crate::builders::mark_as_root] for documentation.
-    StartMarkAsRoot,
+    /// `true` is an [crate::builders::embedded_root].
+    StartMarkAsRoot(bool),
     EndMarkAsRoot,
+
+    /// The host's dispatch depth. See [crate::builders::host_frame] for documentation.
+    StartHostFrame(u8),
+    EndHostFrame,
+
+    /// The host's dispatch depth. See [crate::builders::host_part] for documentation.
+    StartHostPart(u8),
+    EndHostPart,
+}
+
+// `Tag` must fit next to the tag of [crate::FormatElement] (see the size assertion in `format_element/mod.rs`),
+// so its payloads keep it 4-byte aligned: no `u64` or plain pointer (use `packed(4)` like [Prefix]).
+const _: () = assert!(
+    size_of::<Tag>() <= 12 && align_of::<Tag>() <= 4,
+    "`Tag` exceeds 12 bytes or 4-byte alignment, `FormatElement` would exceed 16 bytes"
+);
+
+/// What a [Tag::StartLineSuffix] does where another line suffix already waits for the end of the line.
+/// Only the printer knows: it decides whether a soft line in between broke.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct LineSuffixMode {
+    /// Behind a waiting one, it goes on a line of its own.
+    pub(crate) apart: bool,
+    /// With none waiting, it is no suffix: its content prints in place, and takes width.
+    /// `will_break` looks into it, the propagation of a hard line break to the groups around does not.
+    pub(crate) in_place: bool,
 }
 
 impl Tag {
@@ -91,9 +118,11 @@ impl Tag {
                 | Tag::StartIndentIfGroupBreaks(_)
                 | Tag::StartFill
                 | Tag::StartEntry
-                | Tag::StartLineSuffix
+                | Tag::StartLineSuffix(_)
                 | Tag::StartLabelled(_)
-                | Tag::StartMarkAsRoot
+                | Tag::StartMarkAsRoot(_)
+                | Tag::StartHostFrame(_)
+                | Tag::StartHostPart(_)
         )
     }
 
@@ -104,11 +133,11 @@ impl Tag {
 
     pub const fn kind(&self) -> TagKind {
         use Tag::{
-            EndAlign, EndConditionalContent, EndDedent, EndEntry, EndFill, EndGroup, EndIndent,
-            EndIndentIfGroupBreaks, EndLabelled, EndLineSuffix, EndMarkAsRoot, EndPrefix,
-            StartAlign, StartConditionalContent, StartDedent, StartEntry, StartFill, StartGroup,
-            StartIndent, StartIndentIfGroupBreaks, StartLabelled, StartLineSuffix, StartMarkAsRoot,
-            StartPrefix,
+            EndAlign, EndConditionalContent, EndDedent, EndEntry, EndFill, EndGroup, EndHostFrame,
+            EndHostPart, EndIndent, EndIndentIfGroupBreaks, EndLabelled, EndLineSuffix,
+            EndMarkAsRoot, EndPrefix, StartAlign, StartConditionalContent, StartDedent, StartEntry,
+            StartFill, StartGroup, StartHostFrame, StartHostPart, StartIndent,
+            StartIndentIfGroupBreaks, StartLabelled, StartLineSuffix, StartMarkAsRoot, StartPrefix,
         };
 
         match self {
@@ -121,9 +150,11 @@ impl Tag {
             StartIndentIfGroupBreaks(_) | EndIndentIfGroupBreaks(_) => TagKind::IndentIfGroupBreaks,
             StartFill | EndFill => TagKind::Fill,
             StartEntry | EndEntry => TagKind::Entry,
-            StartLineSuffix | EndLineSuffix => TagKind::LineSuffix,
+            StartLineSuffix(_) | EndLineSuffix => TagKind::LineSuffix,
             StartLabelled(_) | EndLabelled => TagKind::Labelled,
-            StartMarkAsRoot | EndMarkAsRoot => TagKind::MarkAsRoot,
+            StartMarkAsRoot(_) | EndMarkAsRoot => TagKind::MarkAsRoot,
+            StartHostFrame(_) | EndHostFrame => TagKind::HostFrame,
+            StartHostPart(_) | EndHostPart => TagKind::HostPart,
         }
     }
 }
@@ -146,19 +177,22 @@ pub enum TagKind {
     Labelled,
     TailwindClass,
     MarkAsRoot,
+    HostFrame,
+    HostPart,
 }
 
 #[derive(Debug, Copy, Default, Clone, Eq, PartialEq)]
+#[repr(u8)]
 pub enum GroupMode {
     /// Print group in flat mode.
     #[default]
-    Flat,
+    Flat = 0,
 
     /// The group should be printed in expanded mode
-    Expand,
+    Expand = 1,
 
     /// Expand mode has been propagated from an enclosing group to this group.
-    Propagated,
+    Propagated = 2,
 }
 
 impl GroupMode {
@@ -167,15 +201,50 @@ impl GroupMode {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Default)]
+/// The bits of a [`Group`] that hold its [`GroupMode`].
+pub(super) const MODE_MASK: u32 = 0b11;
+
+#[derive(Default)]
 pub struct Group {
     id: Option<GroupId>,
-    mode: Cell<GroupMode>,
+    /// The mode (the low 2 bits) and what the printer notes about the group (`format_element/flat.rs`).
+    bits: Cell<u32>,
+}
+
+/// Keeps the mode only, not the rest of the printer's notes: they describe the content after this start tag,
+/// which a clone written into rewritten IR does not share.
+/// (A mode the analysis propagated stays, as it did when a pre-print walk propagated it.)
+impl Clone for Group {
+    fn clone(&self) -> Self {
+        Self { id: self.id, bits: Cell::new(self.bits.get() & MODE_MASK) }
+    }
+}
+
+/// By id and mode: the printer's notes are a cache.
+impl PartialEq for Group {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.mode() == other.mode()
+    }
+}
+
+impl Eq for Group {}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the printer's notes are a cache, as for `PartialEq`"
+)]
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group")
+            .field("id", &self.id)
+            .field("mode", &Cell::new(self.mode()))
+            .finish()
+    }
 }
 
 impl Group {
     pub fn new() -> Self {
-        Self { id: None, mode: Cell::new(GroupMode::Flat) }
+        Self { id: None, bits: Cell::new(0) }
     }
 
     #[must_use]
@@ -186,18 +255,41 @@ impl Group {
 
     #[must_use]
     pub fn with_mode(mut self, mode: GroupMode) -> Self {
-        self.mode = Cell::new(mode);
+        self.bits = Cell::new(mode as u32);
         self
     }
 
+    #[inline]
     pub fn mode(&self) -> GroupMode {
-        self.mode.get()
+        match self.bits.get() & MODE_MASK {
+            0 => GroupMode::Flat,
+            1 => GroupMode::Expand,
+            _ => GroupMode::Propagated,
+        }
     }
 
-    pub fn propagate_expand(&self) {
-        if self.mode.get() == GroupMode::Flat {
-            self.mode.set(GroupMode::Propagated);
+    /// Expands the group while its IR is built, when what was written into it turns out to break
+    /// (its mode becomes [`GroupMode::Propagated`], as if a line in it expanded it).
+    ///
+    /// Not after the printer analyzed it: what it noted for the groups around it would go stale.
+    pub fn expand(&self) {
+        debug_assert!(
+            self.bits.get() & !MODE_MASK == 0,
+            "`Group::expand` after the printer analyzed the group"
+        );
+        if self.mode() == GroupMode::Flat {
+            self.bits.set(self.bits.get() | GroupMode::Propagated as u32);
         }
+    }
+
+    #[inline]
+    pub(crate) fn bits(&self) -> u32 {
+        self.bits.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_bits(&self, bits: u32) {
+        self.bits.set(bits);
     }
 
     pub fn id(&self) -> Option<GroupId> {
@@ -261,8 +353,10 @@ impl Align {
 /// The string a [Tag::StartPrefix] prints after the indention on every new line.
 ///
 /// Prefixes are syntax tokens (`"> "`, `" * "`) or syntax columns ([Self::spaces]), so `'static`;
-/// the double reference keeps the payload one pointer wide (see the size assertion in `format_element/mod.rs`).
+/// the double reference keeps the payload one pointer wide, and `packed(4)` keeps [Tag] 4-byte aligned
+/// (see the size assertion next to [Tag]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C, packed(4))]
 pub struct Prefix(pub(crate) &'static &'static str);
 
 /// The widest single space prefix, wider runs chain several (see [Prefix::spaces]).
@@ -315,7 +409,7 @@ impl Prefix {
 /// Registering the name also asserts that no two labels share a `value`.
 #[derive(Eq, PartialEq, Copy, Clone)]
 pub struct LabelId {
-    value: u64,
+    value: u32,
 }
 
 impl std::fmt::Debug for LabelId {
@@ -344,9 +438,9 @@ mod debug_names {
 
     /// All `(value, name)` pairs ever registered.
     /// Labels are few (one `Label` impl per language with a handful of variants), so a linear scan is fine.
-    static NAMES: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
+    static NAMES: Mutex<Vec<(u32, &'static str)>> = Mutex::new(Vec::new());
 
-    pub(super) fn record(value: u64, name: &'static str) {
+    pub(super) fn record(value: u32, name: &'static str) {
         let mut names = NAMES.lock().unwrap();
         if let Some((_, existing_name)) = names.iter().find(|(existing, _)| *existing == value) {
             assert_eq!(
@@ -358,7 +452,7 @@ mod debug_names {
         }
     }
 
-    pub(super) fn lookup(value: u64) -> Option<&'static str> {
+    pub(super) fn lookup(value: u32) -> Option<&'static str> {
         NAMES
             .lock()
             .unwrap()
@@ -370,8 +464,8 @@ mod debug_names {
 /// Defines the valid labels of a language. You want to have at most one implementation per formatter
 /// project.
 pub trait Label {
-    /// Returns the `u64` uniquely identifying this specific label.
-    fn id(&self) -> u64;
+    /// Returns the `u32` uniquely identifying this specific label.
+    fn id(&self) -> u32;
 
     /// Returns the name of the label that is shown in debug builds.
     fn debug_name(&self) -> &'static str;

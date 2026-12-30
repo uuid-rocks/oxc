@@ -64,11 +64,18 @@ export async function runMigratePrettier() {
 
   // `printWidth` has different default between Prettier and Oxfmt.
   // Oxfmt default is 100, Prettier default is 80.
+  // But Prettier uses `.editorconfig`'s `max_line_length` if any, and so does Oxfmt only when unset.
   if (typeof oxfmtrc.printWidth !== "number") {
-    warnings.push(
-      `"printWidth" is not set in Prettier config, defaulting to 80 (Oxfmt default: 100)`,
-    );
-    oxfmtrc.printWidth = 80;
+    if (await editorconfigSetsPrintWidth(cwd)) {
+      warnings.push(
+        `"printWidth" is not set in Prettier config, leaving it unset since Prettier uses \`.editorconfig\`'s \`max_line_length\` instead`,
+      );
+    } else {
+      warnings.push(
+        `"printWidth" is not set in Prettier config, defaulting to 80 (Oxfmt default: 100)`,
+      );
+      oxfmtrc.printWidth = 80;
+    }
   }
   // `sortPackageJson` is enabled by default in Oxfmt, but Prettier does not have this.
   // Only enable if `prettier-plugin-packagejson` is used.
@@ -87,18 +94,18 @@ export async function runMigratePrettier() {
       console.log(`  - Migrated "${IANVS_PLUGIN}" options to "sortImports"`);
     }
   }
-  Object.assign(oxfmtrc, migratePluginOptions(options, enabledPlugins, true));
-  // JHPATCH: Apply prettier-plugin-toml defaults that differ from Oxfmt's
-  if (oxfmtrc.toml) {
-    oxfmtrc.toml = { ...TOML_PLUGIN_DEFAULTS, ...oxfmtrc.toml };
-  }
-  // JHPATCH: Use the project's prettier-plugin-astro, whose version Prettier used
-  if (oxfmtrc.astro && resolveFromCwd(cwd, "prettier-plugin-astro")) {
-    oxfmtrc.astro = { ...oxfmtrc.astro, useProjectPlugin: true };
-    console.log(
-      `  - Enabled "astro.useProjectPlugin" to format with the installed "prettier-plugin-astro"`,
+
+  // Prettier formats these only with a plugin, but Oxfmt always does.
+  const newlyFormatted = ["svelte", "astro", "toml"].filter(
+    (lang) => !enabledPlugins.has(`prettier-plugin-${lang}`),
+  );
+  if (newlyFormatted.length > 0) {
+    warnings.push(
+      `Oxfmt also formats ${newlyFormatted.map((lang) => `"**/*.${lang}"`).join(", ")} by default, add them to "ignorePatterns" to skip`,
     );
   }
+
+  Object.assign(oxfmtrc, migratePluginOptions(options, enabledPlugins, true));
   // JHPATCH: Follow Prettier 3.9's output when the project uses Prettier 3.9 or later
   if (isPrettier39OrLater(cwd)) {
     oxfmtrc.prettierCompat = "3.9";
@@ -192,7 +199,7 @@ const warnings: string[] = [];
 // https://github.com/prettier/prettier/blob/main/src/config/prettier-config/config-searcher.js
 const CONFIG_FILES = [
   "package.json",
-  // ponytail: `package.yaml` is not searched, since checking its `prettier` field requires YAML parser
+  // `package.yaml` is not searched, since checking its `prettier` field requires YAML parser
   ".prettierrc",
   ".prettierrc.json",
   ".prettierrc.yml",
@@ -267,6 +274,28 @@ async function loadPrettierConfig(path: string): Promise<Record<string, unknown>
 
 async function importJson(path: string) {
   return (await import(pathToFileURL(path).href, { with: { type: "json" } })).default;
+}
+
+// Ask Prettier, to follow its `.editorconfig` handling as-is.
+// - An extension-less path does not match `[*.ext]` sections, close to Oxfmt's root `[*]` section
+// - Compare with `editorconfig: false`, not to mistake `overrides` matching the path for it
+// NOTE: This relies on the bundled Prettier.
+// If it is not bundled anymore, resolve the user's one via `createRequire(cwd)` instead.
+async function editorconfigSetsPrintWidth(cwd: string): Promise<boolean> {
+  try {
+    const { resolveConfig } = await import("prettier");
+    const path = join(cwd, "__oxfmt_migrate__");
+    const [withEditorconfig, withoutEditorconfig] = await Promise.all([
+      resolveConfig(path, { editorconfig: true }),
+      resolveConfig(path, { editorconfig: false }),
+    ]);
+    return withEditorconfig?.printWidth !== withoutEditorconfig?.printWidth;
+  } catch (err) {
+    warnings.push(
+      `Failed to check \`.editorconfig\` for "printWidth": ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 }
 
 async function resolvePrettierIgnore(cwd: string) {
@@ -374,10 +403,11 @@ const PARSER_TO_LANGUAGE = new Map<unknown, Language>([
   ["glimmer", "handlebars"],
   ["svelte", "svelte"],
   ["astro", "astro"],
+  ["toml", "toml"],
 ]);
 
 // Plugin options: only enable when the corresponding Prettier plugin is used.
-// Empty object means "enabled with defaults"; Tailwind, Svelte and Astro are disabled by default.
+// Empty object means "enabled with defaults"; for Svelte and Astro, that only enables MDX code blocks, files are always formatted.
 // In overrides, namespaces are deep-merged with top-level, so only set ones are needed.
 function migratePluginOptions(
   options: Record<string, unknown>,
@@ -388,7 +418,8 @@ function migratePluginOptions(
   for (const [plugin, oxfmtKey, mapping, transform] of NAMESPACED_PLUGINS) {
     if (!enabledPlugins.has(plugin)) continue;
     const migrated = migrateMappedOptions(options, mapping, transform);
-    if (!isTopLevel && Object.keys(migrated).length === 0) continue;
+    // JHPATCH: An empty `toml` enables nothing
+    if ((!isTopLevel || oxfmtKey === "toml") && Object.keys(migrated).length === 0) continue;
     result[oxfmtKey] = migrated;
     if (isTopLevel) console.log(`  - Migrated "${plugin}" options to "${oxfmtKey}"`);
   }
@@ -422,29 +453,9 @@ const ASTRO_OPTION_MAPPING: Record<string, string> = {
   compressHTML: "astroCompressHTML",
 };
 
-// JHPATCH: prettier-plugin-toml options, which have the same names in Oxfmt's `toml`
-const TOML_OPTION_MAPPING: Record<string, string> = Object.fromEntries(
-  [
-    "alignEntries",
-    "alignComments",
-    "allowedBlankLines",
-    "arrayAutoExpand",
-    "arrayAutoCollapse",
-    "compactArrays",
-    "compactInlineTables",
-    "compactEntries",
-    "indentTables",
-    "indentEntries",
-    "reorderKeys",
-  ].map((key) => [key, key]),
-);
-
-// JHPATCH: prettier-plugin-toml defaults that differ from Oxfmt's; Taplo always aligns single comments, the plugin trims the input
-const TOML_PLUGIN_DEFAULTS = {
-  alignComments: true,
-  alignSingleComments: true,
-  allowedBlankLines: 1,
-  trimLeadingBlankLines: true,
+// JHPATCH: Oxfmt's `toml` has only this prettier-plugin-toml option
+const TOML_OPTION_MAPPING: Record<string, string> = {
+  alignEntries: "alignEntries",
 };
 
 const NAMESPACED_PLUGINS = [
@@ -506,12 +517,11 @@ function normalizeAstroCompressHTML(prettierKey: string, value: unknown): unknow
   return value ? "html" : "none";
 }
 
-// JHPATCH: Helpers for the @ianvs/prettier-plugin-sort-imports, prettier-plugin-astro and Prettier version migration
+// JHPATCH: Helpers for the @ianvs/prettier-plugin-sort-imports and Prettier version migration
 function pickIanvsOptions(options: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(options).filter(([key]) => IANVS_OPTIONS.has(key)));
 }
 
-// Node.js resolution from `cwd`, as `astro.useProjectPlugin` resolves the plugin.
 function resolveFromCwd(cwd: string, request: string): string | null {
   try {
     return createRequire(join(cwd, "noop.js")).resolve(request);

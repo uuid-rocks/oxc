@@ -18,12 +18,13 @@ use crate::{
 
 /// Writes a front matter block.
 ///
-/// The body dispatches through the session when a dispatcher is installed
+/// The body dispatches through the session when it formats embedded languages ([`crate::FormatSession::formats_embedded_languages`])
 /// and its resolved language is in `embeddable_languages`, the whole block stays verbatim otherwise.
 /// Membership means "gets the frame treatment", not "gets formatted":
 /// a member language without a serving formatter keeps its body verbatim (`PreserveOriginal`),
-/// but its EMPTY block still normalizes through the frame when a dispatcher is installed.
-/// Never fails; any refusal (`PreserveOriginal`, operational error, no dispatcher, non-embeddable language)
+/// but its EMPTY block still normalizes through the frame then.
+/// Never fails; any refusal (`PreserveOriginal`, operational error, embedded languages not formatted, non-embeddable language,
+/// a body starting with a delimiter)
 /// keeps the block's bytes as-is while the host document still formats.
 ///
 /// The composed shape (Prettier `embed.js` + its css/markdown printers):
@@ -36,20 +37,27 @@ pub fn write_front_matter<'a, C: FormatContext>(
     f: &mut Formatter<'_, 'a, C>,
 ) {
     let language = fm.language();
-    if f.session().has_dispatcher() && embeddable_languages.contains(&language) {
+    if f.session().formats_embedded_languages() && embeddable_languages.contains(&language) {
         let body = fm.value.trim();
         if body.is_empty() {
             write_frame(fm, None, f);
             return;
         }
+        // An indented delimiter on the first line (` ---`) never closes the block,
+        // but trimmed and formatted it starts a line and closes it early on the next parse.
+        // Keep the block verbatim, see apps/oxfmt/DIVERGENCES.md#front-matter-indented-delimiter.
+        //
         // The body is a Fragment:
         // front matter inside front matter must never acquire envelope semantics
         // (generic FM recursion).
-        if let Some(ir) = dispatch_fragment_ir(f, language, body, None) {
+        if !body.starts_with(fm.start_delimiter)
+            && !body.starts_with(fm.end_delimiter)
+            && let Some(ir) = dispatch_fragment_ir(f, language, body, None)
+        {
             write_frame(fm, Some(ir), f);
             return;
         }
-        // `PreserveOriginal` or an operational error:
+        // A body starting with a delimiter, `PreserveOriginal` or an operational error:
         // fall through to the verbatim block below.
     }
     write!(f, text(fm.raw));

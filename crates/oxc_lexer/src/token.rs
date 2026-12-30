@@ -1,7 +1,9 @@
 use std::{
     fmt::{self, Display},
-    mem, slice,
+    slice,
 };
+
+use oxc_simd::{BASELINE, Cpu, cpu_multiversion};
 
 macro_rules! define_token_kind {
     ($( $variant:ident = $value:literal => $name:literal ),+ $(,)?) => {
@@ -13,8 +15,8 @@ macro_rules! define_token_kind {
         /// pipeline computes kinds arithmetically and blends them in SIMD
         /// registers, so it works on the raw `u8` and only the crate boundary
         /// is typed.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
         #[repr(u8)]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum TokenKind {
             $( $variant = $value, )+
         }
@@ -24,9 +26,10 @@ macro_rules! define_token_kind {
             pub const VARIANTS: &'static [TokenKind] = &[ $( TokenKind::$variant, )+ ];
 
             /// The kind `byte` denotes, or `None` if it is not a declared discriminant.
+            #[cpu_multiversion]
             #[inline]
             #[must_use]
-            pub const fn from_u8(byte: u8) -> Option<Self> {
+            pub(crate) const fn from_u8(byte: u8, _cpu: impl Cpu) -> Option<Self> {
                 match byte {
                     $( $value => Some(Self::$variant), )+
                     _ => None,
@@ -44,10 +47,10 @@ macro_rules! define_token_kind {
         }
 
         /// Constants used by `tk!` macro.
-        #[doc(hidden)]
-        #[allow(unused, clippy::allow_attributes)]
         #[expect(non_upper_case_globals)]
-        pub(crate) mod __kind_u8 {
+        #[allow(unused, clippy::allow_attributes)]
+        #[doc(hidden)]
+        pub mod __kind_u8 {
             use super::TokenKind;
 
             $(
@@ -61,7 +64,8 @@ define_token_kind! {
     Eof = 0 => "EOF",
 
     Ident = 1 => "IDENT",
-    PrivateIdent = 2 => "PRIVATE_IDENT",
+    // Keyword matching takes kinds up to `Number` for word chars, so no other emitted kind is there.
+    Decimal = 2 => "DECIMAL",
     Number = 3 => "NUMBER",
     BigInt = 4 => "BIGINT",
     String = 5 => "STRING",
@@ -72,8 +76,9 @@ define_token_kind! {
     TemplateTail = 10 => "TEMPLATE_TAIL",
 
     LineComment = 11 => "LINE_COMMENT",
-    BlockComment = 12 => "BLOCK_COMMENT",
-    Hashbang = 13 => "HASHBANG",
+    // Trivia can't be 12, which has the same low nibble as `\` in `NOT_OUTPUT`.
+    Hashbang = 12 => "HASHBANG",
+    BlockComment = 13 => "BLOCK_COMMENT",
     Whitespace = 14 => "WHITESPACE",
     LineTerminator = 15 => "LINE_TERMINATOR",
 
@@ -84,7 +89,7 @@ define_token_kind! {
     TemplateHeadCooked = 20 => "TEMPLATE_HEAD_COOKED",
     TemplateMiddleCooked = 21 => "TEMPLATE_MIDDLE_COOKED",
     TemplateTailCooked = 22 => "TEMPLATE_TAIL_COOKED",
-    Decimal = 23 => "DECIMAL",
+    PrivateIdent = 23 => "PRIVATE_IDENT",
     Float = 24 => "FLOAT",
     Binary = 25 => "BINARY",
     Octal = 26 => "OCTAL",
@@ -93,64 +98,69 @@ define_token_kind! {
     JsxTagEnd = 29 => "JSX_TAG_END",
     JsxLt = 30 => "JSX_LT",
 
-    LBrace = 32 => "{",
-    RBrace = 33 => "}",
-    LParen = 34 => "(",
-    RParen = 35 => ")",
-    LBracket = 36 => "[",
-    RBracket = 37 => "]",
-    Dot = 38 => ".",
-    Ellipsis = 39 => "...",
-    Semi = 40 => ";",
-    Comma = 41 => ",",
-    Colon = 42 => ":",
-    Question = 43 => "?",
-    OptionalChain = 44 => "?.",
-    Nullish = 45 => "??",
-    NullishEq = 46 => "??=",
-    Arrow = 47 => "=>",
-    Lt = 48 => "<",
-    Le = 49 => "<=",
-    Gt = 50 => ">",
-    Ge = 51 => ">=",
-    Eq = 52 => "=",
-    EqEq = 53 => "==",
-    EqEqEq = 54 => "===",
-    Bang = 55 => "!",
-    BangEq = 56 => "!=",
-    BangEqEq = 57 => "!==",
-    Plus = 58 => "+",
-    PlusPlus = 59 => "++",
-    PlusEq = 60 => "+=",
-    Minus = 61 => "-",
-    MinusMinus = 62 => "--",
-    MinusEq = 63 => "-=",
-    Star = 64 => "*",
-    StarStar = 65 => "**",
-    StarEq = 66 => "*=",
-    StarStarEq = 67 => "**=",
-    Slash = 68 => "/",
-    SlashEq = 69 => "/=",
-    Percent = 70 => "%",
-    PercentEq = 71 => "%=",
-    Amp = 72 => "&",
-    AmpAmp = 73 => "&&",
-    AmpEq = 74 => "&=",
-    AmpAmpEq = 75 => "&&=",
-    Pipe = 76 => "|",
-    PipePipe = 77 => "||",
-    PipeEq = 78 => "|=",
-    PipePipeEq = 79 => "||=",
-    Caret = 80 => "^",
-    CaretEq = 81 => "^=",
-    Tilde = 82 => "~",
-    LShift = 83 => "<<",
-    LShiftEq = 84 => "<<=",
-    RShift = 85 => ">>",
-    RShiftEq = 86 => ">>=",
-    URShift = 87 => ">>>",
-    URShiftEq = 88 => ">>>=",
-    At = 89 => "@",
+    // A punctuator of one character is its own kind, so `classify` can use the source as kinds.
+    // Longer operators use letters, which are never a kind, as a word's kind is `Ident`.
+    Bang = b'!' => "!",
+    Percent = b'%' => "%",
+    Amp = b'&' => "&",
+    LParen = b'(' => "(",
+    RParen = b')' => ")",
+    Star = b'*' => "*",
+    Plus = b'+' => "+",
+    Comma = b',' => ",",
+    Minus = b'-' => "-",
+    Dot = b'.' => ".",
+    Slash = b'/' => "/",
+    Colon = b':' => ":",
+    Semi = b';' => ";",
+    Lt = b'<' => "<",
+    Eq = b'=' => "=",
+    Gt = b'>' => ">",
+    Question = b'?' => "?",
+    At = b'@' => "@",
+    Ellipsis = b'A' => "...",
+    OptionalChain = b'B' => "?.",
+    Nullish = b'C' => "??",
+    NullishEq = b'D' => "??=",
+    Arrow = b'E' => "=>",
+    Le = b'F' => "<=",
+    Ge = b'G' => ">=",
+    EqEq = b'H' => "==",
+    EqEqEq = b'I' => "===",
+    BangEq = b'J' => "!=",
+    BangEqEq = b'K' => "!==",
+    PlusPlus = b'L' => "++",
+    PlusEq = b'M' => "+=",
+    MinusMinus = b'N' => "--",
+    MinusEq = b'O' => "-=",
+    StarStar = b'P' => "**",
+    StarEq = b'Q' => "*=",
+    StarStarEq = b'R' => "**=",
+    SlashEq = b'S' => "/=",
+    PercentEq = b'T' => "%=",
+    AmpAmp = b'U' => "&&",
+    AmpEq = b'V' => "&=",
+    AmpAmpEq = b'W' => "&&=",
+    PipePipe = b'X' => "||",
+    PipeEq = b'Y' => "|=",
+    PipePipeEq = b'Z' => "||=",
+    LBracket = b'[' => "[",
+    RBracket = b']' => "]",
+    Caret = b'^' => "^",
+    CaretEq = b'a' => "^=",
+    LShift = b'b' => "<<",
+    LShiftEq = b'c' => "<<=",
+    RShift = b'd' => ">>",
+    RShiftEq = b'e' => ">>=",
+    URShift = b'f' => ">>>",
+    URShiftEq = b'g' => ">>>=",
+    LBrace = b'{' => "{",
+    Pipe = b'|' => "|",
+    RBrace = b'}' => "}",
+    Tilde = b'~' => "~",
+
+    // The byte that is no other kind and has no use in the source, so it's its own kind too.
+    Invalid = 0x7F => "INVALID",
 
     KwBreak = 128 => "break",
     KwCase = 129 => "case",
@@ -235,8 +245,6 @@ define_token_kind! {
     KwUnique = 204 => "unique",
     KwUnknown = 205 => "unknown",
     KwUsing = 206 => "using",
-
-    Invalid = 255 => "INVALID",
 }
 
 /// Get the numeric (`u8`) value of a [`TokenKind`], or an `|` pattern of several.
@@ -280,14 +288,14 @@ macro_rules! matches_tk {
 
 pub(crate) use matches_tk;
 
-/// First punctuator kind - the token-kind space reserves [32, 128) for them.
-pub(crate) const OP_KIND_BASE: u8 = tk!(LBrace);
+/// First punctuator kind - the token-kind space reserves [32, 127) for them.
+pub const OP_KIND_BASE: u8 = tk!(Bang);
 #[cfg_attr(not(test), expect(dead_code, reason = "only used in tests"))]
-pub(crate) const OP_KIND_MAX: u8 = tk!(At);
+pub const OP_KIND_MAX: u8 = tk!(Tilde);
 
-/// First keyword kind: every kind `>= KW_KIND_BASE` other than [`TokenKind::Invalid`] is a keyword.
+/// First keyword kind: every kind `>= KW_KIND_BASE` is a keyword.
 pub const KW_KIND_BASE: u8 = tk!(KwBreak);
-pub(crate) const KW_KIND_MAX: u8 = tk!(KwUsing);
+pub const KW_KIND_MAX: u8 = tk!(KwUsing);
 
 impl TokenKind {
     #[inline]
@@ -296,22 +304,12 @@ impl TokenKind {
         self as u8
     }
 
-    /// # SAFETY
-    ///
-    /// `byte` must be a declared discriminant, i.e. `TokenKind::from_u8(byte).is_some()`.
-    #[inline]
-    #[must_use]
-    pub const unsafe fn from_u8_unchecked(byte: u8) -> Self {
-        debug_assert!(Self::from_u8(byte).is_some(), "not a declared TokenKind discriminant");
-        // SAFETY: the caller guarantees `byte` is a declared discriminant, and
-        // `TokenKind` is `#[repr(u8)]`, so it shares `u8`'s layout.
-        unsafe { mem::transmute::<u8, Self>(byte) }
-    }
-
     #[inline]
     #[must_use]
     pub const fn is_trivia(self) -> bool {
-        is_trivia_byte(self as u8)
+        let cpu = BASELINE;
+
+        is_trivia_byte(self as u8, cpu)
     }
 
     #[inline]
@@ -384,28 +382,11 @@ impl Display for TokenKind {
     }
 }
 
-/// Reinterpret raw kind bytes written by the pipeline as [`TokenKind`]s.
-///
-/// # SAFETY
-///
-/// Every byte in `bytes` must be a declared [`TokenKind`] discriminant. The
-/// pipeline only ever writes kinds that came from `opmap`'s tables or
-/// from the named constants in `pipeline`, so this holds for any range the
-/// lexer has written; it does *not* hold for uninitialised arena memory.
+/// The kinds as their discriminant bytes.
 #[inline]
-pub(crate) const unsafe fn kinds_from_bytes(bytes: &[u8]) -> &[TokenKind] {
-    // SAFETY: `TokenKind` is `#[repr(u8)]` so it has the same size and
-    // alignment as `u8`, and the caller guarantees every byte is a declared
-    // discriminant.
-    unsafe { slice::from_raw_parts(bytes.as_ptr().cast::<TokenKind>(), bytes.len()) }
-}
-
-#[inline]
-pub(crate) fn debug_assert_kind_bytes(bytes: &[u8]) {
-    debug_assert!(
-        bytes.iter().all(|&b| TokenKind::from_u8(b).is_some()),
-        "lexer wrote a byte that is not a declared TokenKind discriminant"
-    );
+pub fn kind_bytes(kinds: &[TokenKind]) -> &[u8] {
+    // SAFETY: TokenKind is repr(u8), so each kind is one initialized byte.
+    unsafe { slice::from_raw_parts(kinds.as_ptr().cast::<u8>(), kinds.len()) }
 }
 
 pub const SPAN_SENTINELS: usize = 8;
@@ -414,9 +395,11 @@ pub const TRIVIA_MIN: u8 = tk!(LineComment);
 pub const TRIVIA_MAX: u8 = tk!(LineTerminator);
 
 /// [`TokenKind::is_trivia`] on a raw kind byte, for the pipeline's `u8` lanes.
-#[inline]
+#[cpu_multiversion]
+#[expect(clippy::inline_always)]
+#[inline(always)]
 #[must_use]
-pub(crate) const fn is_trivia_byte(kind: u8) -> bool {
+pub const fn is_trivia_byte(kind: u8, _cpu: impl Cpu) -> bool {
     kind.wrapping_sub(TRIVIA_MIN) <= TRIVIA_MAX - TRIVIA_MIN
 }
 
@@ -437,34 +420,8 @@ pub mod token_flags {
 const _: () = assert!(tk!(Hashbang) > tk!(LineComment));
 const _: () = assert!(tk!(Hashbang) < tk!(LineTerminator));
 
-/// Bit 31 of a `starts` entry: reserved "newline before this token" flag.
-/// The lexer does not set it yet, but consumers must still read offsets
-/// through [`offset`].
-pub const NEWLINE_BEFORE_MASK: u32 = 0x8000_0000;
-
-pub const OFFSET_MASK: u32 = 0x7FFF_FFFF;
-
-/// Maximum lexable source length in bytes, imposed by the 31-bit offset field.
-pub const MAX_SOURCE_LEN: u32 = OFFSET_MASK;
-
-#[inline]
-pub const fn offset(s: u32) -> u32 {
-    s & OFFSET_MASK
-}
-
-#[inline]
-pub const fn newline(s: u32) -> bool {
-    (s & NEWLINE_BEFORE_MASK) != 0
-}
-
-#[inline]
-pub const fn pack_start(offset: u32, newline_before: bool) -> u32 {
-    debug_assert!(offset <= OFFSET_MASK);
-    if newline_before { offset | NEWLINE_BEFORE_MASK } else { offset }
-}
-
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
 pub struct StringSpan {
     pub start: u32,
     pub end_and_flags: u32,
@@ -481,17 +438,19 @@ impl StringSpan {
     pub const COOKED_INVALID_MASK: u32 = 0x8000_0000;
     pub const START_MASK: u32 = 0x7FFF_FFFF;
 
+    #[cpu_multiversion]
     #[inline(always)]
     #[must_use]
-    pub const fn new(start: u32, end: u32, lone_surrogates: bool) -> Self {
+    pub(crate) const fn new(start: u32, end: u32, lone_surrogates: bool, _cpu: impl Cpu) -> Self {
         debug_assert!(end <= Self::END_MASK);
         let end_and_flags = if lone_surrogates { end | Self::LONE_SURROGATES_MASK } else { end };
         Self { start, end_and_flags }
     }
 
+    #[cpu_multiversion]
     #[inline(always)]
     #[must_use]
-    pub const fn with_cooked_invalid(self) -> Self {
+    pub(crate) const fn with_cooked_invalid(self, _cpu: impl Cpu) -> Self {
         Self { start: self.start | Self::COOKED_INVALID_MASK, end_and_flags: self.end_and_flags }
     }
 
@@ -522,22 +481,24 @@ impl StringSpan {
 
 #[cfg(test)]
 mod tests {
-    use crate::{LexOptions, Lexer, PAD};
+    use oxc_simd::{Cpu, DynCpu, test_cpus};
 
-    use super::{KW_KIND_BASE, TRIVIA_MAX, TRIVIA_MIN, TokenKind};
+    use crate::{LexOptions, Lexer, PAD, Tokens};
 
-    #[test]
-    fn from_u8_round_trips_every_variant() {
+    use super::{KW_KIND_BASE, OP_KIND_BASE, OP_KIND_MAX, TRIVIA_MAX, TRIVIA_MIN, TokenKind};
+
+    #[test_cpus]
+    fn from_u8_round_trips_every_variant(cpu: impl Cpu) {
         for &kind in TokenKind::VARIANTS {
-            assert_eq!(TokenKind::from_u8(kind as u8), Some(kind), "{}", kind.name());
+            assert_eq!(TokenKind::from_u8(kind as u8, cpu), Some(kind), "{}", kind.name());
         }
     }
 
-    #[test]
-    fn from_u8_agrees_with_the_discriminant_for_all_256_bytes() {
+    #[test_cpus]
+    fn from_u8_agrees_with_the_discriminant_for_all_256_bytes(cpu: impl Cpu) {
         let declared: Vec<u8> = TokenKind::VARIANTS.iter().map(|k| *k as u8).collect();
         for byte in 0..=u8::MAX {
-            match TokenKind::from_u8(byte) {
+            match TokenKind::from_u8(byte, cpu) {
                 Some(kind) => {
                     assert_eq!(kind as u8, byte);
                     assert!(declared.contains(&byte));
@@ -569,10 +530,13 @@ mod tests {
             if kind.is_trivia() {
                 assert!((TRIVIA_MIN..=TRIVIA_MAX).contains(&byte), "{}", kind.name());
             }
+            if !matches!(kind, TokenKind::Eof | TokenKind::Ident | TokenKind::Decimal) {
+                assert!(byte >= tk!(Number), "{} looks like a word char", kind.name());
+            }
         }
         #[expect(clippy::assertions_on_constants)]
         {
-            assert!(tk!(LBrace) >= 32 && tk!(At) < KW_KIND_BASE);
+            assert!(OP_KIND_BASE > 32 && OP_KIND_MAX < tk!(Invalid) && tk!(Invalid) < KW_KIND_BASE);
         }
         assert!(!TokenKind::Invalid.is_keyword());
         assert!(TokenKind::Hashbang.is_trivia());
@@ -585,12 +549,8 @@ mod tests {
         assert!(!TokenKind::String.is_numeric());
     }
 
-    /// Backs the safety invariant of [`kinds_from_bytes`] -
-    /// the lexer never emits a byte outside the declared discriminants.
-    ///
-    /// [`kinds_from_bytes`]: super::kinds_from_bytes
-    #[test]
-    fn every_emitted_kind_is_declared() {
+    #[test_cpus]
+    fn every_emitted_kind_is_declared(cpu: DynCpu) {
         const SOURCES: [&str; 6] = [
             "#!/usr/bin/env node\nlet x = 0b1_0 + 0o7 + 0xFF + 1.5e3 + 9n;",
             "class A { #p = 1; static { this.#p ??= 2; } get x() { return `a${1}b${2}c`; } }",
@@ -605,11 +565,11 @@ mod tests {
             bytes.extend_from_slice(&[0u8; PAD]);
             for (jsx, ts) in [(false, false), (true, false), (false, true), (true, true)] {
                 let opts = LexOptions { jsx, ts, ..Default::default() };
-                let mut lexer = Lexer::new();
-                lexer.lex(&bytes, n, opts);
-                for kind in lexer.kinds() {
+                let mut tokens = Tokens::new();
+                Lexer::new_with_cpu(cpu).lex(&bytes, n, opts, &mut tokens);
+                for kind in tokens.kinds() {
                     assert_eq!(
-                        TokenKind::from_u8(*kind as u8),
+                        TokenKind::from_u8(*kind as u8, cpu),
                         Some(*kind),
                         "undeclared kind {} from {src:?}",
                         *kind as u8

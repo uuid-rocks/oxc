@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,9 @@ use crate::core::{Language, utils};
 ///
 /// Most options are the same as Prettier's options, but not all of them.
 /// In addition, some options are our own extensions.
+///
+/// `Languages` is about the code, wherever it is written:
+/// e.g. JS includes `<script>` in Vue and code blocks in Markdown.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Oxfmtrc {
@@ -19,6 +22,9 @@ pub struct Oxfmtrc {
     pub format_config: FormatConfig,
     /// File-specific overrides.
     /// When a file matches multiple overrides, the later override takes precedence (array order matters).
+    ///
+    /// Embedded code uses the options of the file that contains it:
+    /// e.g. an override for `*.css` does not apply to `<style>` in Vue.
     ///
     /// - Default: `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,20 +121,22 @@ pub struct FormatConfig {
     ///
     /// For JSX, you can set the `jsxSingleQuote` option.
     ///
-    /// - Languages: JS, JSX, TS, TSX, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars, Svelte, Astro
+    /// - Languages: JS, JSX, TS, TSX, JSON5, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars
     /// - Default: `false`
     /// - Overrides `.editorconfig.quote_type`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_quote: Option<bool>,
     /// Use single quotes instead of double quotes in JSX.
     ///
-    /// - Languages: JSX, TSX
+    /// For Astro, it applies to the template under `astro.compressHTML: "jsx"`, laid out as JSX.
+    ///
+    /// - Languages: JSX, TSX, Astro
     /// - Default: `false`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jsx_single_quote: Option<bool>,
     /// Change when properties in objects are quoted.
     ///
-    /// - Languages: JS, JSX, TS, TSX
+    /// - Languages: JS, JSX, TS, TSX, JSON5
     /// - Default: `"as-needed"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_props: Option<QuotePropsConfig>,
@@ -136,7 +144,7 @@ pub struct FormatConfig {
     ///
     /// A single-line array, for example, never gets trailing commas.
     ///
-    /// - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, CSS, Less, SCSS, YAML
+    /// - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, SCSS, YAML
     /// - Default: `"all"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailing_comma: Option<TrailingCommaConfig>,
@@ -208,10 +216,11 @@ pub struct FormatConfig {
     /// With `"off"`, these parts are kept as-is.
     ///
     /// NOTE: Some languages behave differently.
-    /// For Svelte, formatting fails with `"off"`, a limitation of `prettier-plugin-svelte`.
-    /// For Astro, the frontmatter is still formatted, but by Prettier instead of Oxfmt (use `astro.skipFrontmatter` to keep it as-is).
+    /// For Svelte, `{}` expressions and block heads are Svelte's own syntax and are still formatted; `<script>` and `<style>` are kept as-is.
+    /// For Astro, the frontmatter and `{}` expressions are Astro's own language and are still formatted
+    /// (use `astro.skipFrontmatter` to keep the frontmatter as-is); `<script>` and `<style>` are kept as-is.
     ///
-    /// - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, Svelte, Astro, Markdown, MDX
+    /// - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, MJML, Handlebars, Svelte, Astro, Markdown, MDX
     /// - Default: `"auto"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedded_language_formatting: Option<EmbeddedLanguageFormattingConfig>,
@@ -229,12 +238,13 @@ pub struct FormatConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prose_wrap: Option<ProseWrapConfig>,
 
-    // ============================================================================================
-    // Prettier compatible options and only used by Prettier
-    // ============================================================================================
     /// Specify the global whitespace sensitivity.
     ///
-    /// - Languages: HTML, Angular, Vue, Handlebars, Svelte
+    /// For Astro, it applies in every `astro.compressHTML` mode.
+    /// Under `"jsx"`, where whitespace with a line break renders nothing, `"ignore"` can drop a rendered space:
+    /// `<p>a <i>x</i> b</p>` prints `a<i>x</i>b`.
+    ///
+    /// - Languages: HTML, Angular, Vue, MJML, Handlebars, Svelte, Astro
     /// - Default: `"css"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_whitespace_sensitivity: Option<HtmlWhitespaceSensitivityConfig>,
@@ -317,29 +327,29 @@ pub struct FormatConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prettier_compat: Option<PrettierCompatConfig>,
 
-    /// Options for `prettier-plugin-svelte`.
+    /// Options for Svelte files, which are always formatted.
+    /// `false` does not skip them, use `ignorePatterns` instead.
     ///
-    /// Pass `true` or an object to enable `.svelte` file formatting, `false` to disable (handy in overrides).
-    /// Setting `true` resets to defaults, dropping options inherited from a parent scope.
+    /// An object, even an empty one, also enables ` ```svelte ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-svelte`.
     ///
-    /// NOTE: `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
+    /// NOTE: For MDX, `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
     /// Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
     ///
-    /// - Languages: Svelte
-    /// - Default: Disabled
+    /// - Languages: Svelte, MDX
+    /// - Default: Svelte files formatted with the defaults below, MDX code blocks disabled
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svelte: Option<SvelteUserConfig>,
 
-    /// Options for `prettier-plugin-astro`.
+    /// Options for Astro files, which are always formatted.
+    /// `false` does not skip them, use `ignorePatterns` instead.
     ///
-    /// Pass `true` or an object to enable `.astro` file formatting, `false` to disable (handy in overrides).
-    /// Setting `true` resets to defaults, dropping options inherited from a parent scope.
+    /// An object, even an empty one, also enables ` ```astro ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-astro`.
     ///
-    /// NOTE: `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
+    /// NOTE: For MDX, `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
     /// Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
     ///
-    /// - Languages: Astro
-    /// - Default: Disabled
+    /// - Languages: Astro, MDX
+    /// - Default: Astro files formatted with the defaults below, MDX code blocks disabled
     #[serde(skip_serializing_if = "Option::is_none")]
     pub astro: Option<AstroUserConfig>,
 
@@ -350,12 +360,8 @@ pub struct FormatConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<MarkdownConfig>,
 
-    // JHPATCH: toml options to match prettier-plugin-toml configs
+    // JHPATCH: toml options (toml.alignEntries)
     /// Options for TOML files and TOML embedded in other languages (front matter, Markdown code blocks).
-    ///
-    /// Option names follow [prettier-plugin-toml](https://github.com/un-ts/prettier/tree/master/packages/toml),
-    /// but unset options keep Taplo's defaults, which differ from the plugin's for
-    /// `alignComments`, `alignSingleComments` and `allowedBlankLines`.
     ///
     /// - Languages: TOML
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,23 +377,12 @@ impl FormatConfig {
         !matches!(self.embedded_language_formatting, Some(EmbeddedLanguageFormattingConfig::Off))
     }
 
-    /// Whether `prettier-plugin-svelte` is enabled by this config.
-    ///
-    /// Enabled when `svelte` is set to `true` or an object;
-    /// disabled when unset or `false`.
-    pub fn is_svelte_enabled(&self) -> bool {
-        matches!(self.svelte, Some(SvelteUserConfig::Bool(true) | SvelteUserConfig::Object(_)))
+    /// The `sortTailwindcss` settings, `None` when sorting is off.
+    pub fn tailwind_config(&self) -> Option<SortTailwindcssConfig> {
+        self.sort_tailwindcss.clone().and_then(SortTailwindcssUserConfig::into_config)
     }
 
-    /// Whether `prettier-plugin-astro` is enabled by this config.
-    ///
-    /// Enabled when `astro` is set to `true` or an object;
-    /// disabled when unset or `false`.
-    pub fn is_astro_enabled(&self) -> bool {
-        matches!(self.astro, Some(AstroUserConfig::Bool(true) | AstroUserConfig::Object(_)))
-    }
-
-    // JHPATCH: Enables oxc_formatter for JS in MDX when sortImports is set (sortImports in MDX)
+    // JHPATCH: Enables import sorting for JS in MDX (sortImports in MDX)
     /// Whether import sorting is enabled by this config.
     ///
     /// Enabled when `sortImports` is set to `true` or an object;
@@ -429,17 +424,6 @@ impl FormatConfig {
                     utils::normalize_relative_path(base_dir, path).to_string_lossy().to_string(),
                 );
             }
-        }
-    }
-
-    // JHPATCH: Record the directory the project prettier-plugin-astro is resolved from (astro.useProjectPlugin)
-    /// Record `base_dir` as the directory `prettier-plugin-astro` is resolved from,
-    /// when `astro.useProjectPlugin` is enabled.
-    pub fn resolve_astro_plugin_dir(&mut self, base_dir: &Path) {
-        if let Some(AstroUserConfig::Object(ref mut astro)) = self.astro
-            && astro.use_project_plugin == Some(true)
-        {
-            astro.project_plugin_dir = Some(base_dir.to_path_buf());
         }
     }
 
@@ -633,6 +617,9 @@ pub struct SortImportsConfig {
     pub sort_side_effects: Option<bool>,
     /// Sort in ascending or descending order.
     ///
+    /// This applies to import sources only;
+    /// the order of `groups` (and of entries within a group) is kept as is.
+    ///
     /// - Default: `"asc"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<SortOrderConfig>,
@@ -794,7 +781,10 @@ pub struct SortImportsConfig {
     /// - `wildcard`: Imports containing the wildcard (`* as`) specifier.
     /// - `named`: Imports containing at least one named specifier.
     ///
-    /// Wrap groups in an array to sort them together as a single group (order within the array does not matter).
+    /// Wrap groups in an array to sort them together as a single group.
+    /// The order within the array is only used to break ties between imports from the same source,
+    /// e.g. `["type-external", "value-external"]` puts `import type { T } from "a"` before `import { v } from "a"`.
+    /// Like the order of groups, it is not reversed by `order: "desc"`.
     ///
     /// To override `newlinesBetween` at a specific group boundary,
     /// put a `{ "newlinesBetween": boolean }` marker object at that position.
@@ -1192,16 +1182,48 @@ impl SvelteUserConfig {
     }
 }
 
+/// `svelte.sortOrder`: `prettier-plugin-svelte`'s `svelteSortOrder` choices,
+/// the four sections in an order, or `none` to keep the order written.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SvelteSortOrderConfig {
+    OptionsScriptsMarkupStyles,
+    OptionsScriptsStylesMarkup,
+    OptionsMarkupStylesScripts,
+    OptionsMarkupScriptsStyles,
+    OptionsStylesMarkupScripts,
+    OptionsStylesScriptsMarkup,
+    ScriptsOptionsMarkupStyles,
+    ScriptsOptionsStylesMarkup,
+    MarkupOptionsStylesScripts,
+    MarkupOptionsScriptsStyles,
+    StylesOptionsMarkupScripts,
+    StylesOptionsScriptsMarkup,
+    ScriptsMarkupOptionsStyles,
+    ScriptsStylesOptionsMarkup,
+    MarkupStylesOptionsScripts,
+    MarkupScriptsOptionsStyles,
+    StylesMarkupOptionsScripts,
+    StylesScriptsOptionsMarkup,
+    ScriptsMarkupStylesOptions,
+    ScriptsStylesMarkupOptions,
+    MarkupStylesScriptsOptions,
+    MarkupScriptsStylesOptions,
+    StylesMarkupScriptsOptions,
+    StylesScriptsMarkupOptions,
+    None,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SvelteConfig {
-    /// The order in which Svelte component sections are printed.
-    /// Join `options`, `scripts`, `markup`, `styles` with `-` in the desired order,
-    /// or use `none` to keep the original order.
+    /// The order in which Svelte component sections are printed:
+    /// `options`, `scripts`, `markup` and `styles` joined with `-` in the desired order,
+    /// or `none` to keep the original order.
     ///
     /// - Default: `"options-scripts-markup-styles"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<String>,
+    pub sort_order: Option<SvelteSortOrderConfig>,
     /// Whether to allow attribute shorthand if attribute name and expression are the same.
     ///
     /// - Default: `true`
@@ -1248,23 +1270,12 @@ pub struct AstroConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_frontmatter: Option<bool>,
     /// Mirror of Astro's `compressHTML` config.
-    /// Tells the formatter which whitespace the compiler will collapse.
+    /// Tells the formatter which whitespace the compiler will collapse, and so how the template lays out:
+    /// `"jsx"` as JSX (as `prettier-plugin-astro` prints it), `"html"` and `"none"` as HTML.
     ///
     /// - Default: `"jsx"`
     #[serde(rename = "compressHTML", skip_serializing_if = "Option::is_none")]
     pub compress_html: Option<AstroCompressHtmlConfig>,
-    // JHPATCH: astro.useProjectPlugin option for projects that pin prettier-plugin-astro
-    /// Whether to use the `prettier-plugin-astro` installed in your project (e.g. `0.14.x`) instead of the bundled version.
-    /// It is resolved from the directory of the config file (the current working directory for the Node.js API).
-    /// Formatting fails if it cannot be resolved.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub use_project_plugin: Option<bool>,
-    /// Directory `prettier-plugin-astro` is resolved from when `use_project_plugin` is enabled.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub project_plugin_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -1298,80 +1309,16 @@ pub struct MarkdownConfig {
 
 // ---
 
-// JHPATCH: toml options: oxc-toml settings under prettier-plugin-toml names
+// JHPATCH: toml options (toml.alignEntries)
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TomlConfig {
-    /// Align consecutive entries vertically.
+    /// Align the `=` of consecutive entries.
+    /// A blank line, a comment line or a table header ends the run.
     ///
     /// - Default: `false`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_entries: Option<bool>,
-    /// Align consecutive comments after entries and array items vertically.
-    ///
-    /// - Default: `false` (`prettier-plugin-toml`: `true`)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub align_comments: Option<bool>,
-    /// When `alignComments` is enabled, also align a comment that has no neighbor.
-    ///
-    /// `prettier-plugin-toml` has no such option and always aligns it.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub align_single_comments: Option<bool>,
-    /// The maximum number of consecutive blank lines.
-    ///
-    /// - Default: `2` (`prettier-plugin-toml`: `1`)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_blank_lines: Option<u32>,
-    /// Expand arrays that exceed `printWidth` to multiple lines.
-    ///
-    /// - Default: `true`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_auto_expand: Option<bool>,
-    /// Collapse arrays that fit in `printWidth` and contain no comments.
-    ///
-    /// - Default: `true`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub array_auto_collapse: Option<bool>,
-    /// Omit whitespace padding inside single-line arrays.
-    ///
-    /// - Default: `true`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compact_arrays: Option<bool>,
-    /// Omit whitespace padding inside inline tables.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compact_inline_tables: Option<bool>,
-    /// Omit whitespace around `=`.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compact_entries: Option<bool>,
-    /// Indent subtables and arrays of tables under their parent table, if they come in order.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indent_tables: Option<bool>,
-    /// Indent entries under tables.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indent_entries: Option<bool>,
-    /// Alphabetically reorder keys that are not separated by blank lines.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reorder_keys: Option<bool>,
-    // JHPATCH: toml.trimLeadingBlankLines, which prettier-plugin-toml always does
-    /// Remove the blank lines at the start of the file.
-    ///
-    /// `prettier-plugin-toml` has no such option and always removes them.
-    ///
-    /// - Default: `false`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trim_leading_blank_lines: Option<bool>,
 }
 
 // ---

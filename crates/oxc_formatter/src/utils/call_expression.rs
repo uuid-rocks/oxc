@@ -34,8 +34,8 @@ pub fn is_test_call_expression(call: &AstNode<CallExpression<'_>>, comments: &Co
     is_test_call_shape(call, comments) && !has_comment_around_arguments(call, comments)
 }
 
-/// The compact test call layout joins arguments with spaces, which breaks comment order.
-fn has_comment_around_arguments(call: &CallExpression, comments: &Comments) -> bool {
+/// The compact layouts (a test call, `require` and `define`) join arguments with spaces, which breaks comment order.
+pub fn has_comment_around_arguments(call: &CallExpression, comments: &Comments) -> bool {
     let first = call.type_arguments.as_ref().map_or(call.callee.span().end, |t| t.span.end);
     let starts = iter::once(first).chain(call.arguments.iter().map(|a| a.span().end));
     let ends = call.arguments.iter().map(|a| a.span().start).chain(iter::once(call.span.end));
@@ -189,6 +189,13 @@ pub fn callee_name_iterator<'b>(expr: &'b Expression<'_>) -> Option<impl Iterato
 /// ├─ skip|xit|xdescribe|xtest|fit|fdescribe|ftest
 /// └─ Deno.test
 /// ```
+///
+/// Names outside Prettier's list are DIVERGENCES.md#vitest-test-call.
+///
+/// NOTE: `skipIf`, `runIf` and `extend` match only a direct `(name, callback)` call,
+/// which is not how Vitest uses them.
+/// `it.skipIf(cond)("name", fn)` has a call as its callee, so it is not a test call here, same as Prettier.
+/// `test.extend` takes a fixtures object, not a test call either.
 ///
 /// Implementation (trie-tree) is inspired by the article:
 /// <https://craftinginterpreters.com/scanning-on-demand.html#tries-and-state-machines>

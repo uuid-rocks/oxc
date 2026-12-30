@@ -72,6 +72,36 @@ export type SortPackageJsonUserConfig = boolean | SortPackageJsonConfig;
 export type SortPackageJsonPresetConfig = "oxfmt" | "sort-package-json";
 export type SortTailwindcssUserConfig = boolean | SortTailwindcssConfig;
 export type SvelteUserConfig = boolean | SvelteConfig;
+/**
+ * `svelte.sortOrder`: `prettier-plugin-svelte`'s `svelteSortOrder` choices,
+ * the four sections in an order, or `none` to keep the order written.
+ */
+export type SvelteSortOrderConfig =
+  | "options-scripts-markup-styles"
+  | "options-scripts-styles-markup"
+  | "options-markup-styles-scripts"
+  | "options-markup-scripts-styles"
+  | "options-styles-markup-scripts"
+  | "options-styles-scripts-markup"
+  | "scripts-options-markup-styles"
+  | "scripts-options-styles-markup"
+  | "markup-options-styles-scripts"
+  | "markup-options-scripts-styles"
+  | "styles-options-markup-scripts"
+  | "styles-options-scripts-markup"
+  | "scripts-markup-options-styles"
+  | "scripts-styles-options-markup"
+  | "markup-styles-options-scripts"
+  | "markup-scripts-options-styles"
+  | "styles-markup-options-scripts"
+  | "styles-scripts-options-markup"
+  | "scripts-markup-styles-options"
+  | "scripts-styles-markup-options"
+  | "markup-styles-scripts-options"
+  | "markup-scripts-styles-options"
+  | "styles-markup-scripts-options"
+  | "styles-scripts-markup-options"
+  | "none";
 export type TrailingCommaConfig = "all" | "es5" | "none";
 
 /**
@@ -79,6 +109,9 @@ export type TrailingCommaConfig = "all" | "es5" | "none";
  *
  * Most options are the same as Prettier's options, but not all of them.
  * In addition, some options are our own extensions.
+ *
+ * `Languages` is about the code, wherever it is written:
+ * e.g. JS includes `<script>` in Vue and code blocks in Markdown.
  */
 export interface Oxfmtrc {
   /**
@@ -97,16 +130,16 @@ export interface Oxfmtrc {
    */
   associations?: OxfmtAssociationConfig[];
   /**
-   * Options for `prettier-plugin-astro`.
+   * Options for Astro files, which are always formatted.
+   * `false` does not skip them, use `ignorePatterns` instead.
    *
-   * Pass `true` or an object to enable `.astro` file formatting, `false` to disable (handy in overrides).
-   * Setting `true` resets to defaults, dropping options inherited from a parent scope.
+   * An object, even an empty one, also enables ` ```astro ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-astro`.
    *
-   * NOTE: `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
+   * NOTE: For MDX, `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
    * Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
    *
-   * - Languages: Astro
-   * - Default: Disabled
+   * - Languages: Astro, MDX
+   * - Default: Astro files formatted with the defaults below, MDX code blocks disabled
    */
   astro?: AstroUserConfig;
   /**
@@ -135,10 +168,11 @@ export interface Oxfmtrc {
    * With `"off"`, these parts are kept as-is.
    *
    * NOTE: Some languages behave differently.
-   * For Svelte, formatting fails with `"off"`, a limitation of `prettier-plugin-svelte`.
-   * For Astro, the frontmatter is still formatted, but by Prettier instead of Oxfmt (use `astro.skipFrontmatter` to keep it as-is).
+   * For Svelte, `{}` expressions and block heads are Svelte's own syntax and are still formatted; `<script>` and `<style>` are kept as-is.
+   * For Astro, the frontmatter and `{}` expressions are Astro's own language and are still formatted
+   * (use `astro.skipFrontmatter` to keep the frontmatter as-is); `<script>` and `<style>` are kept as-is.
    *
-   * - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, Svelte, Astro, Markdown, MDX
+   * - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, MJML, Handlebars, Svelte, Astro, Markdown, MDX
    * - Default: `"auto"`
    */
   embeddedLanguageFormatting?: EmbeddedLanguageFormattingConfig;
@@ -163,7 +197,11 @@ export interface Oxfmtrc {
   /**
    * Specify the global whitespace sensitivity.
    *
-   * - Languages: HTML, Angular, Vue, Handlebars, Svelte
+   * For Astro, it applies in every `astro.compressHTML` mode.
+   * Under `"jsx"`, where whitespace with a line break renders nothing, `"ignore"` can drop a rendered space:
+   * `<p>a <i>x</i> b</p>` prints `a<i>x</i>b`.
+   *
+   * - Languages: HTML, Angular, Vue, MJML, Handlebars, Svelte, Astro
    * - Default: `"css"`
    */
   htmlWhitespaceSensitivity?: HtmlWhitespaceSensitivityConfig;
@@ -198,7 +236,9 @@ export interface Oxfmtrc {
   /**
    * Use single quotes instead of double quotes in JSX.
    *
-   * - Languages: JSX, TSX
+   * For Astro, it applies to the template under `astro.compressHTML: "jsx"`, laid out as JSX.
+   *
+   * - Languages: JSX, TSX, Astro
    * - Default: `false`
    */
   jsxSingleQuote?: boolean;
@@ -221,6 +261,9 @@ export interface Oxfmtrc {
   /**
    * File-specific overrides.
    * When a file matches multiple overrides, the later override takes precedence (array order matters).
+   *
+   * Embedded code uses the options of the file that contains it:
+   * e.g. an override for `*.css` does not apply to `<style>` in Vue.
    *
    * - Default: `[]`
    */
@@ -261,7 +304,7 @@ export interface Oxfmtrc {
   /**
    * Change when properties in objects are quoted.
    *
-   * - Languages: JS, JSX, TS, TSX
+   * - Languages: JS, JSX, TS, TSX, JSON5
    * - Default: `"as-needed"`
    */
   quoteProps?: QuotePropsConfig;
@@ -284,7 +327,7 @@ export interface Oxfmtrc {
    *
    * For JSX, you can set the `jsxSingleQuote` option.
    *
-   * - Languages: JS, JSX, TS, TSX, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars, Svelte, Astro
+   * - Languages: JS, JSX, TS, TSX, JSON5, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars
    * - Default: `false`
    * - Overrides `.editorconfig.quote_type`
    */
@@ -324,16 +367,16 @@ export interface Oxfmtrc {
    */
   sortTailwindcss?: SortTailwindcssUserConfig;
   /**
-   * Options for `prettier-plugin-svelte`.
+   * Options for Svelte files, which are always formatted.
+   * `false` does not skip them, use `ignorePatterns` instead.
    *
-   * Pass `true` or an object to enable `.svelte` file formatting, `false` to disable (handy in overrides).
-   * Setting `true` resets to defaults, dropping options inherited from a parent scope.
+   * An object, even an empty one, also enables ` ```svelte ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-svelte`.
    *
-   * NOTE: `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
+   * NOTE: For MDX, `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
    * Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
    *
-   * - Languages: Svelte
-   * - Default: Disabled
+   * - Languages: Svelte, MDX
+   * - Default: Svelte files formatted with the defaults below, MDX code blocks disabled
    */
   svelte?: SvelteUserConfig;
   /**
@@ -347,10 +390,6 @@ export interface Oxfmtrc {
   /**
    * Options for TOML files and TOML embedded in other languages (front matter, Markdown code blocks).
    *
-   * Option names follow [prettier-plugin-toml](https://github.com/un-ts/prettier/tree/master/packages/toml),
-   * but unset options keep Taplo's defaults, which differ from the plugin's for
-   * `alignComments`, `alignSingleComments` and `allowedBlankLines`.
-   *
    * - Languages: TOML
    */
   toml?: TomlConfig;
@@ -359,7 +398,7 @@ export interface Oxfmtrc {
    *
    * A single-line array, for example, never gets trailing commas.
    *
-   * - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, CSS, Less, SCSS, YAML
+   * - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, SCSS, YAML
    * - Default: `"all"`
    */
   trailingComma?: TrailingCommaConfig;
@@ -405,7 +444,8 @@ export interface AstroConfig {
   allowShorthand?: boolean;
   /**
    * Mirror of Astro's `compressHTML` config.
-   * Tells the formatter which whitespace the compiler will collapse.
+   * Tells the formatter which whitespace the compiler will collapse, and so how the template lays out:
+   * `"jsx"` as JSX (as `prettier-plugin-astro` prints it), `"html"` and `"none"` as HTML.
    *
    * - Default: `"jsx"`
    */
@@ -416,14 +456,6 @@ export interface AstroConfig {
    * - Default: `false`
    */
   skipFrontmatter?: boolean;
-  /**
-   * Whether to use the `prettier-plugin-astro` installed in your project (e.g. `0.14.x`) instead of the bundled version.
-   * It is resolved from the directory of the config file (the current working directory for the Node.js API).
-   * Formatting fails if it cannot be resolved.
-   *
-   * - Default: `false`
-   */
-  useProjectPlugin?: boolean;
   [k: string]: unknown;
 }
 export interface JsdocConfig {
@@ -545,16 +577,16 @@ export interface FormatConfig {
    */
   arrowParens?: ArrowParensConfig;
   /**
-   * Options for `prettier-plugin-astro`.
+   * Options for Astro files, which are always formatted.
+   * `false` does not skip them, use `ignorePatterns` instead.
    *
-   * Pass `true` or an object to enable `.astro` file formatting, `false` to disable (handy in overrides).
-   * Setting `true` resets to defaults, dropping options inherited from a parent scope.
+   * An object, even an empty one, also enables ` ```astro ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-astro`.
    *
-   * NOTE: `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
+   * NOTE: For MDX, `prettier-plugin-astro` requires the `@astrojs/compiler-rs` package at runtime.
    * Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
    *
-   * - Languages: Astro
-   * - Default: Disabled
+   * - Languages: Astro, MDX
+   * - Default: Astro files formatted with the defaults below, MDX code blocks disabled
    */
   astro?: AstroUserConfig;
   /**
@@ -583,10 +615,11 @@ export interface FormatConfig {
    * With `"off"`, these parts are kept as-is.
    *
    * NOTE: Some languages behave differently.
-   * For Svelte, formatting fails with `"off"`, a limitation of `prettier-plugin-svelte`.
-   * For Astro, the frontmatter is still formatted, but by Prettier instead of Oxfmt (use `astro.skipFrontmatter` to keep it as-is).
+   * For Svelte, `{}` expressions and block heads are Svelte's own syntax and are still formatted; `<script>` and `<style>` are kept as-is.
+   * For Astro, the frontmatter and `{}` expressions are Astro's own language and are still formatted
+   * (use `astro.skipFrontmatter` to keep the frontmatter as-is); `<script>` and `<style>` are kept as-is.
    *
-   * - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, Svelte, Astro, Markdown, MDX
+   * - Languages: JS, JSX, TS, TSX, CSS, SCSS, Less, HTML, Vue, Angular, MJML, Handlebars, Svelte, Astro, Markdown, MDX
    * - Default: `"auto"`
    */
   embeddedLanguageFormatting?: EmbeddedLanguageFormattingConfig;
@@ -611,7 +644,11 @@ export interface FormatConfig {
   /**
    * Specify the global whitespace sensitivity.
    *
-   * - Languages: HTML, Angular, Vue, Handlebars, Svelte
+   * For Astro, it applies in every `astro.compressHTML` mode.
+   * Under `"jsx"`, where whitespace with a line break renders nothing, `"ignore"` can drop a rendered space:
+   * `<p>a <i>x</i> b</p>` prints `a<i>x</i>b`.
+   *
+   * - Languages: HTML, Angular, Vue, MJML, Handlebars, Svelte, Astro
    * - Default: `"css"`
    */
   htmlWhitespaceSensitivity?: HtmlWhitespaceSensitivityConfig;
@@ -638,7 +675,9 @@ export interface FormatConfig {
   /**
    * Use single quotes instead of double quotes in JSX.
    *
-   * - Languages: JSX, TSX
+   * For Astro, it applies to the template under `astro.compressHTML: "jsx"`, laid out as JSX.
+   *
+   * - Languages: JSX, TSX, Astro
    * - Default: `false`
    */
   jsxSingleQuote?: boolean;
@@ -694,7 +733,7 @@ export interface FormatConfig {
   /**
    * Change when properties in objects are quoted.
    *
-   * - Languages: JS, JSX, TS, TSX
+   * - Languages: JS, JSX, TS, TSX, JSON5
    * - Default: `"as-needed"`
    */
   quoteProps?: QuotePropsConfig;
@@ -717,7 +756,7 @@ export interface FormatConfig {
    *
    * For JSX, you can set the `jsxSingleQuote` option.
    *
-   * - Languages: JS, JSX, TS, TSX, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars, Svelte, Astro
+   * - Languages: JS, JSX, TS, TSX, JSON5, CSS, Less, SCSS, Markdown, MDX, YAML, Handlebars
    * - Default: `false`
    * - Overrides `.editorconfig.quote_type`
    */
@@ -757,16 +796,16 @@ export interface FormatConfig {
    */
   sortTailwindcss?: SortTailwindcssUserConfig;
   /**
-   * Options for `prettier-plugin-svelte`.
+   * Options for Svelte files, which are always formatted.
+   * `false` does not skip them, use `ignorePatterns` instead.
    *
-   * Pass `true` or an object to enable `.svelte` file formatting, `false` to disable (handy in overrides).
-   * Setting `true` resets to defaults, dropping options inherited from a parent scope.
+   * An object, even an empty one, also enables ` ```svelte ` code blocks in MDX, which Oxfmt formats through `prettier-plugin-svelte`.
    *
-   * NOTE: `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
+   * NOTE: For MDX, `prettier-plugin-svelte` requires the `svelte` package (`svelte/compiler`) at runtime.
    * Oxfmt does NOT bundle it, so install it in your project, otherwise formatting fails.
    *
-   * - Languages: Svelte
-   * - Default: Disabled
+   * - Languages: Svelte, MDX
+   * - Default: Svelte files formatted with the defaults below, MDX code blocks disabled
    */
   svelte?: SvelteUserConfig;
   /**
@@ -780,10 +819,6 @@ export interface FormatConfig {
   /**
    * Options for TOML files and TOML embedded in other languages (front matter, Markdown code blocks).
    *
-   * Option names follow [prettier-plugin-toml](https://github.com/un-ts/prettier/tree/master/packages/toml),
-   * but unset options keep Taplo's defaults, which differ from the plugin's for
-   * `alignComments`, `alignSingleComments` and `allowedBlankLines`.
-   *
    * - Languages: TOML
    */
   toml?: TomlConfig;
@@ -792,7 +827,7 @@ export interface FormatConfig {
    *
    * A single-line array, for example, never gets trailing commas.
    *
-   * - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, CSS, Less, SCSS, YAML
+   * - Languages: JS, JSX, TS, TSX, JSONC, JSON5, TOML, SCSS, YAML
    * - Default: `"all"`
    */
   trailingComma?: TrailingCommaConfig;
@@ -891,7 +926,10 @@ export interface SortImportsConfig {
    * - `wildcard`: Imports containing the wildcard (`* as`) specifier.
    * - `named`: Imports containing at least one named specifier.
    *
-   * Wrap groups in an array to sort them together as a single group (order within the array does not matter).
+   * Wrap groups in an array to sort them together as a single group.
+   * The order within the array is only used to break ties between imports from the same source,
+   * e.g. `["type-external", "value-external"]` puts `import type { T } from "a"` before `import { v } from "a"`.
+   * Like the order of groups, it is not reversed by `order: "desc"`.
    *
    * To override `newlinesBetween` at a specific group boundary,
    * put a `{ "newlinesBetween": boolean }` marker object at that position.
@@ -976,6 +1014,9 @@ export interface SortImportsConfig {
   newlinesBetween?: boolean;
   /**
    * Sort in ascending or descending order.
+   *
+   * This applies to import sources only;
+   * the order of `groups` (and of entries within a group) is kept as is.
    *
    * - Default: `"asc"`
    */
@@ -1191,97 +1232,22 @@ export interface SvelteConfig {
    */
   indentScriptAndStyle?: boolean;
   /**
-   * The order in which Svelte component sections are printed.
-   * Join `options`, `scripts`, `markup`, `styles` with `-` in the desired order,
-   * or use `none` to keep the original order.
+   * The order in which Svelte component sections are printed:
+   * `options`, `scripts`, `markup` and `styles` joined with `-` in the desired order,
+   * or `none` to keep the original order.
    *
    * - Default: `"options-scripts-markup-styles"`
    */
-  sortOrder?: string;
+  sortOrder?: SvelteSortOrderConfig;
   [k: string]: unknown;
 }
 export interface TomlConfig {
   /**
-   * Align consecutive comments after entries and array items vertically.
-   *
-   * - Default: `false` (`prettier-plugin-toml`: `true`)
-   */
-  alignComments?: boolean;
-  /**
-   * Align consecutive entries vertically.
+   * Align the `=` of consecutive entries.
+   * A blank line, a comment line or a table header ends the run.
    *
    * - Default: `false`
    */
   alignEntries?: boolean;
-  /**
-   * When `alignComments` is enabled, also align a comment that has no neighbor.
-   *
-   * `prettier-plugin-toml` has no such option and always aligns it.
-   *
-   * - Default: `false`
-   */
-  alignSingleComments?: boolean;
-  /**
-   * The maximum number of consecutive blank lines.
-   *
-   * - Default: `2` (`prettier-plugin-toml`: `1`)
-   */
-  allowedBlankLines?: number;
-  /**
-   * Collapse arrays that fit in `printWidth` and contain no comments.
-   *
-   * - Default: `true`
-   */
-  arrayAutoCollapse?: boolean;
-  /**
-   * Expand arrays that exceed `printWidth` to multiple lines.
-   *
-   * - Default: `true`
-   */
-  arrayAutoExpand?: boolean;
-  /**
-   * Omit whitespace padding inside single-line arrays.
-   *
-   * - Default: `true`
-   */
-  compactArrays?: boolean;
-  /**
-   * Omit whitespace around `=`.
-   *
-   * - Default: `false`
-   */
-  compactEntries?: boolean;
-  /**
-   * Omit whitespace padding inside inline tables.
-   *
-   * - Default: `false`
-   */
-  compactInlineTables?: boolean;
-  /**
-   * Indent entries under tables.
-   *
-   * - Default: `false`
-   */
-  indentEntries?: boolean;
-  /**
-   * Indent subtables and arrays of tables under their parent table, if they come in order.
-   *
-   * - Default: `false`
-   */
-  indentTables?: boolean;
-  /**
-   * Alphabetically reorder keys that are not separated by blank lines.
-   *
-   * - Default: `false`
-   */
-  reorderKeys?: boolean;
-  /**
-   * Remove the blank lines at the start of the file.
-   *
-   * `prettier-plugin-toml` has no such option and always removes them.
-   *
-   * - Default: `false`
-   */
-  trimLeadingBlankLines?: boolean;
   [k: string]: unknown;
 }

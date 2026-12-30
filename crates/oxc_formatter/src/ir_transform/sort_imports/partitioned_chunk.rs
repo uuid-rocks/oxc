@@ -173,7 +173,7 @@ impl<'a> PartitionedChunk<'a> {
                     let moving_comments = metadata.moving_comments;
                     let is_split = metadata.is_split;
                     let joins_comment_when_first = metadata.joins_comment_when_first;
-                    let (group_idx, normalized_source, is_ignored) =
+                    let ((group_idx, subgroup_idx), normalized_source, is_ignored) =
                         compute_import_metadata(metadata, group_matcher, options);
                     // JHPATCH: Imports that keep their position before hoist (sortImports.hoist)
                     let is_ignored = is_ignored || lines.keeps_position;
@@ -194,6 +194,7 @@ impl<'a> PartitionedChunk<'a> {
                         joins_comment_when_first,
                         is_side_effect,
                         group_idx,
+                        subgroup_idx,
                         normalized_source,
                         is_ignored,
                     });

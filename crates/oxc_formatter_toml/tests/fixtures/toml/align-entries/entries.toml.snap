@@ -1,0 +1,75 @@
+---
+source: crates/oxc_formatter_toml/tests/fixtures/mod.rs
+---
+==================== Input ====================
+a = 1
+long-key = "2"
+b . c = 3 # comment
+
+after-blank = 1
+x = 2
+# comment line
+"quoted key" = [1, 2]
+y = { a = 1, long = 2 }
+
+[table]
+k = 1
+kk = [
+  # comment
+  1,
+]
+# prettier-ignore
+as   =   "written"
+z = 1
+zz = 2
+
+==================== Output ====================
+--------------------------------------
+{ alignEntries: true, printWidth: 80 }
+--------------------------------------
+a        = 1
+long-key = "2"
+b.c      = 3 # comment
+
+after-blank = 1
+x           = 2
+# comment line
+"quoted key" = [1, 2]
+y            = { a = 1, long = 2 }
+
+[table]
+k  = 1
+kk = [
+  # comment
+  1,
+]
+# prettier-ignore
+as   =   "written"
+z  = 1
+zz = 2
+
+---------------------------------------
+{ alignEntries: true, printWidth: 100 }
+---------------------------------------
+a        = 1
+long-key = "2"
+b.c      = 3 # comment
+
+after-blank = 1
+x           = 2
+# comment line
+"quoted key" = [1, 2]
+y            = { a = 1, long = 2 }
+
+[table]
+k  = 1
+kk = [
+  # comment
+  1,
+]
+# prettier-ignore
+as   =   "written"
+z  = 1
+zz = 2
+
+===================== End =====================

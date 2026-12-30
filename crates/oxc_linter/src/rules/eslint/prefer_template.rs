@@ -6,7 +6,13 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_macros::declare_oxc_lint;
 use oxc_span::{GetSpan, Span};
 
-use crate::{AstNode, context::LintContext, fixer::RuleFixer, rule::Rule};
+use crate::{
+    AstNode,
+    ast_util::{could_be_asi_hazard, has_comments_outside, outermost_paren_parent},
+    context::LintContext,
+    fixer::RuleFixer,
+    rule::Rule,
+};
 
 fn prefer_template_diagnostic(span: Span) -> OxcDiagnostic {
     OxcDiagnostic::warn("Unexpected string concatenation.")
@@ -56,25 +62,23 @@ impl Rule for PreferTemplate {
         if !matches!(expr.operator, BinaryOperator::Addition) {
             return;
         }
-        // check is the outermost binary expression
-        let not_outermost = ctx.nodes().ancestor_kinds(node.id()).any(
-            |v| matches!(v, AstKind::BinaryExpression(e) if e.operator == BinaryOperator::Addition),
-        );
-        if not_outermost {
+        if outermost_paren_parent(node, ctx).is_some_and(
+            |parent| matches!(parent.kind(), AstKind::BinaryExpression(e) if e.operator == BinaryOperator::Addition),
+        ) {
             return;
         }
         if check_should_report(expr) {
             ctx.diagnostic_with_fix(prefer_template_diagnostic(expr.span), |fixer| {
                 let source_text = fixer.source_text();
 
-                // Octal escape sequences (e.g. \033) and non-octal decimal escapes (\8, \9)
-                // are valid in string literals but illegal in template literals.
-                // Report the diagnostic but skip the autofix (matches ESLint's output: null).
-                if has_octal_or_non_octal_decimal_escape_in_binary(source_text, expr) {
+                if has_unsafe_operand(ctx, &expr.left) || has_unsafe_operand(ctx, &expr.right) {
                     return fixer.noop();
                 }
 
-                let result = build_template_for_binary(source_text, &fixer, expr, None, None);
+                let mut result = build_template_for_binary(source_text, &fixer, expr, None, None);
+                if could_be_asi_hazard(node, ctx) {
+                    result.insert(0, ';');
+                }
                 fixer.replace(expr.span, result)
             });
         }
@@ -163,27 +167,18 @@ fn build_template_for_expr(
     format!("`${{{}{}{}}}`", text_before.unwrap_or(""), expr_text, text_after.unwrap_or(""))
 }
 
-// ---- Octal escape detection ----
-
-/// Check if a binary expression tree contains any string literals with octal
-/// or non-octal decimal escape sequences.
-fn has_octal_or_non_octal_decimal_escape_in_binary(
-    source_text: &str,
-    expr: &BinaryExpression,
-) -> bool {
-    has_octal_or_non_octal_decimal_escape_in_expr(source_text, &expr.left)
-        || has_octal_or_non_octal_decimal_escape_in_expr(source_text, &expr.right)
-}
-
-fn has_octal_or_non_octal_decimal_escape_in_expr(source_text: &str, expr: &Expression) -> bool {
-    match expr.without_parentheses() {
+/// Parentheses are stripped during interpolation, and template literals reject
+/// octal and non-octal decimal escapes that string literals can contain.
+fn has_unsafe_operand(ctx: &LintContext, expr: &Expression) -> bool {
+    let inner = expr.without_parentheses();
+    if has_comments_outside(expr.span(), inner.span(), ctx) {
+        return true;
+    }
+    match inner {
         Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
-            has_octal_or_non_octal_decimal_escape_in_binary(source_text, binary)
+            has_unsafe_operand(ctx, &binary.left) || has_unsafe_operand(ctx, &binary.right)
         }
-        Expression::StringLiteral(lit) => {
-            let raw = &source_text[lit.span.start as usize + 1..lit.span.end as usize - 1];
-            check_octal_escape(raw)
-        }
+        Expression::StringLiteral(lit) => check_octal_escape(ctx.source_range(lit.span.shrink(1))),
         _ => false,
     }
 }
@@ -369,8 +364,8 @@ fn check_should_report(expr: &BinaryExpression) -> bool {
         return false;
     }
 
-    let left = expr.left.get_inner_expression();
-    let right = expr.right.get_inner_expression();
+    let left = expr.left.without_parentheses();
+    let right = expr.right.without_parentheses();
 
     let left_is_string = left.is_string_literal();
     let right_is_string = right.is_string_literal();
@@ -391,8 +386,8 @@ fn all_none_string_literal(expr: &Expression) -> bool {
     if let Expression::BinaryExpression(binary) = expr
         && binary.operator == BinaryOperator::Addition
     {
-        return all_none_string_literal(binary.left.get_inner_expression())
-            && all_none_string_literal(binary.right.get_inner_expression());
+        return all_none_string_literal(binary.left.without_parentheses())
+            && all_none_string_literal(binary.right.without_parentheses());
     }
 
     !expr.is_string_literal()
@@ -402,8 +397,8 @@ fn any_none_string_literal(expr: &Expression) -> bool {
     if let Expression::BinaryExpression(binary) = expr
         && binary.operator == BinaryOperator::Addition
     {
-        return any_none_string_literal(binary.left.get_inner_expression())
-            || any_none_string_literal(binary.right.get_inner_expression());
+        return any_none_string_literal(binary.left.without_parentheses())
+            || any_none_string_literal(binary.right.without_parentheses());
     }
 
     !expr.is_string_literal()
@@ -424,6 +419,9 @@ fn test() {
         r#"var foo = `foo` +
 			    `bar` +
 			    "hoge";"#,
+        r#"a + ("x" as string)"#,
+        r#"a + ("x" satisfies string)"#,
+        r#"a + "x"!"#,
     ];
 
     let fail = vec![
@@ -496,6 +494,17 @@ fn test() {
         r#"var foo = "Hello " + "world " + "another " + test"#,
         r#"'Hello ' + '"world" ' + test"#,
         r#""Hello " + "'world' " + test"#,
+        r#"export function f(a, b, c) { return a + (b ? "|" + c : ""); }"#,
+        r#"export const g = (x) => x + [1].map(function (y) { return "v" + y; }).length;"#,
+        r#"a + ((b ? (("|" + c)) : ""))"#,
+        r#"a + (("|" + c) * d)"#,
+        r#"a + fn("|" + c)"#,
+        r#"a + (() => "|" + c)()"#,
+        r#"a + `${"|" + c}`"#,
+        r#"(a + "x" as string) + c"#,
+        r#"(a + "x" satisfies string) + c"#,
+        r#"(a + "x")! + c"#,
+        r#"((a + "x") as string) + "y""#,
     ];
 
     let fix = vec![
@@ -671,6 +680,34 @@ fn test() {
         ),
         (r#"'Hello ' + '"world" ' + test"#, r#"`Hello ` + `"world" ${  test}`"#, None),
         (r#""Hello " + "'world' " + test"#, "`Hello ` + `'world' ${  test}`", None),
+        (
+            r#"export function f(a, b, c) { return a + (b ? "|" + c : ""); }"#,
+            r#"export function f(a, b, c) { return a + (b ? `|${  c}` : ""); }"#,
+            None,
+        ),
+        (
+            r#"export const g = (x) => x + [1].map(function (y) { return "v" + y; }).length;"#,
+            r"export const g = (x) => x + [1].map(function (y) { return `v${  y}`; }).length;",
+            None,
+        ),
+        (r#"a + ((b ? (("|" + c)) : ""))"#, r#"a + ((b ? ((`|${  c}`)) : ""))"#, None),
+        (r#"a + (("|" + c) * d)"#, "a + ((`|${  c}`) * d)", None),
+        (r#"a + fn("|" + c)"#, "a + fn(`|${  c}`)", None),
+        (r#"a + (() => "|" + c)()"#, "a + (() => `|${  c}`)()", None),
+        (r#"a + (("|" + c))"#, "`${a  }|${  c}`", None),
+        (r#"(a + "x" as string) + c"#, "(`${a  }x` as string) + c", None),
+        (r#"(a + "x" satisfies string) + c"#, "(`${a  }x` satisfies string) + c", None),
+        (r#"(a + "x")! + c"#, "(`${a  }x`)! + c", None),
+        ("foo\n'bar' + baz", "foo\n;`bar${  baz}`", None),
+        ("foo()\n'bar' + baz", "foo()\n;`bar${  baz}`", None),
+        ("foo[0]\n'bar' + baz", "foo[0]\n;`bar${  baz}`", None),
+        ("`template`\n'bar' + baz", "`template`\n;`bar${  baz}`", None),
+        ("'qux'\n'bar' + baz", "'qux'\n;`bar${  baz}`", None),
+        ("foo;\n'bar' + baz", "foo;\n`bar${  baz}`", None),
+        ("'id: ' + (/* keep */ id)", "'id: ' + (/* keep */ id)", None),
+        ("'id: ' + (id /* keep */)", "'id: ' + (id /* keep */)", None),
+        ("'id: ' + (id + '!' /* keep */)", "'id: ' + (id + '!' /* keep */)", None),
+        ("'id: ' + (a /* keep */ * b)", "`id: ${  a /* keep */ * b}`", None),
     ];
 
     Tester::new(PreferTemplate::NAME, PreferTemplate::PLUGIN, pass, fail)

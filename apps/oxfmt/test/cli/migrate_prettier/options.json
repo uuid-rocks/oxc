@@ -26,5 +26,9 @@
   { "cwd": "trivago_plugin", "args": ["--migrate", "prettier"] },
   { "cwd": "toml_plugin", "args": ["--migrate", "prettier"] },
   { "cwd": "prettier_38", "args": ["--migrate", "prettier"] },
-  { "cwd": "ianvs_overrides", "args": ["--migrate", "prettier"] }
+  { "cwd": "ianvs_overrides", "args": ["--migrate", "prettier"] },
+  { "cwd": "editorconfig_root_section", "args": ["--migrate", "prettier"] },
+  { "cwd": "editorconfig_off", "args": ["--migrate", "prettier"] },
+  { "cwd": "editorconfig_section_only", "args": ["--migrate", "prettier"] },
+  { "cwd": "overrides_printwidth_star", "args": ["--migrate", "prettier"] }
 ]

@@ -168,8 +168,11 @@ fn parse_test_config(json: &str) -> JsFormatOptions {
             sort_imports.ignore_case = v;
         }
         if let Some(v) = sort_config.collation {
-            sort_imports.collation =
-                v.parse::<SortCollation>().expect("fixture holds an invalid collation");
+            sort_imports.collation = match v.as_str() {
+                "natural" => SortCollation::Natural,
+                "intl" => SortCollation::Intl,
+                _ => panic!("fixture holds an invalid collation"),
+            };
         }
         if let Some(v) = sort_config.sort_specifiers {
             sort_imports.sort_specifiers = v;
@@ -221,12 +224,14 @@ fn parse_test_config(json: &str) -> JsFormatOptions {
 
 fn format_code(code: &str, options: &JsFormatOptions) -> String {
     use oxc_allocator::Allocator;
+    use oxc_parser::Source;
     use oxc_span::SourceType;
 
     let allocator = Allocator::new();
     let source_type = SourceType::from_path("dummy.tsx").unwrap();
+    let source = Source::from_str(code, source_type, &allocator);
 
-    match oxc_formatter::format(&allocator, code, source_type, options.clone()) {
+    match oxc_formatter::format(source, options.clone()).result {
         Ok(formatted) => formatted.print().unwrap().into_code(),
         Err(error) => panic!("💥 Parser error: {}", error.message),
     }

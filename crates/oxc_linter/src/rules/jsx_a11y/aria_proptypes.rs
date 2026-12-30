@@ -8,7 +8,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_ecmascript::{ToBoolean, WithoutGlobalReferenceInformation};
 use oxc_macros::declare_oxc_lint;
 use oxc_span::Span;
-use oxc_str::CompactStr;
+use oxc_str::{CompactStr, JSStr};
 use oxc_syntax::operator::UnaryOperator;
 
 use crate::{
@@ -77,7 +77,7 @@ impl Rule for AriaProptypes {
         // Only `aria-*` attributes resolve to an `AriaProperty`. Check the prefix without
         // allocating so non-ARIA attributes (including camelCase names that would
         // otherwise allocate a lowercased copy) short-circuit before the lowercasing.
-        if !starts_with_ignore_case(&name, "aria-") {
+        if !starts_with_ignore_case(name.as_bytes(), "aria-") {
             return;
         }
         let name = name.cow_to_ascii_lowercase();
@@ -117,10 +117,7 @@ enum AriaPropType {
 // Whether the attribute value is allowed to be None such as <button aria-expanded>
 fn allow_none_value(aria_prop_type: &AriaPropType) -> bool {
     match aria_prop_type {
-        AriaPropType::Boolean
-        | AriaPropType::OptionalBoolean
-        | AriaPropType::Tristate
-        | AriaPropType::String => true,
+        AriaPropType::Boolean | AriaPropType::OptionalBoolean | AriaPropType::Tristate => true,
         AriaPropType::Token(tokens) | AriaPropType::TokenList(tokens) => {
             // allow None value if "true" is allowed for its tokens
             tokens.iter().any(|token| token == "true")
@@ -157,7 +154,8 @@ fn is_valid_value_for_aria_prop_type(
             {
                 return true;
             }
-            parse_aria_prop_value_as_string(value, false).is_some()
+            // Any string is valid, including one containing a lone surrogate.
+            string_literal_value(value).is_some()
         }
         AriaPropType::Integer | AriaPropType::Number => {
             if let Some(value_string) = parse_aria_prop_value_as_string(value, false) {
@@ -180,11 +178,13 @@ fn is_valid_value_for_aria_prop_type(
                 return true;
             }
 
-            let Some(value_string) = parse_aria_prop_value_as_string(value, false) else {
+            let Some(value_string) = string_literal_value(value) else {
                 return false;
             };
 
-            value_string.split_whitespace().next().is_some()
+            // At least one ID: a code point that is not whitespace.
+            // A lone surrogate is not whitespace.
+            value_string.chars().any(|c| c.to_char().is_none_or(|c| !c.is_whitespace()))
         }
         AriaPropType::Token(valid_tokens) => {
             let Some(value_string) = parse_aria_prop_value_as_string(value, true) else {
@@ -206,6 +206,22 @@ fn is_valid_value_for_aria_prop_type(
             }
             count > 0
         }
+    }
+}
+
+/// The value of a string-shaped attribute:
+/// * A string literal.
+/// * A string literal in an expression container.
+/// * A template literal without substitutions.
+fn string_literal_value<'a>(value: &JSXAttributeValue<'a>) -> Option<JSStr<'a>> {
+    match value {
+        JSXAttributeValue::StringLiteral(string_lit) => Some(string_lit.value),
+        JSXAttributeValue::ExpressionContainer(container) => match &container.expression {
+            JSXExpression::StringLiteral(string_lit) => Some(string_lit.value),
+            JSXExpression::TemplateLiteral(template_lit) => template_lit.single_quasi(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -404,11 +420,17 @@ fn test() {
         "<div aria-hidden={<div />} />",
         r#"<div aria-label="Close" />"#,
         r#"<div aria-label="" />"#,
-        "<div aria-label />",
         "<div aria-label={`Close`} />",
         "<div aria-label={`Hello ${foo}`} />",
         "<div aria-label={`foo-${id}`} />",
         "<div aria-label={`foo-${id} bar`} />",
+        // A string containing a lone surrogate is still a string.
+        r#"<div aria-label={"\uD800"} />"#,
+        r#"<div aria-label={"\uDC00 close"} />"#,
+        r"<div aria-label={`\uD83D\uDE00`} />",
+        r#"<div aria-labelledby={"\uD800"} />"#,
+        r#"<div aria-labelledby={"a \uDC00"} />"#,
+        r"<div aria-controls={`\uD83D\uDE00`} />",
         "<div aria-label={foo} />",
         "<div aria-label={foo.bar} />",
         "<div aria-label={null} />",
@@ -538,6 +560,10 @@ fn test() {
     ];
 
     let fail = vec![
+        // A lone surrogate never matches a token.
+        r#"<div aria-invalid={"\uD800"} />"#,
+        r#"<div aria-checked={"true\uDC00"} />"#,
+        r#"<div aria-level={"\uD83D\uDE00"} />"#,
         r#"<div aria-hidden="yes" />"#,
         r#"<div aria-hidden="no" />"#,
         "<div aria-hidden={1234} />",
@@ -545,6 +571,7 @@ fn test() {
         "<div aria-label={true} />",
         "<div aria-label={false} />",
         "<div aria-label={1234} />",
+        "<div aria-label />",
         "<div aria-label={!true} />",
         r#"<div aria-checked="yes" />"#,
         r#"<div aria-checked="no" />"#,

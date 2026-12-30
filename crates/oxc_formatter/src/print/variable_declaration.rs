@@ -3,9 +3,8 @@ use oxc_ast::ast::*;
 use oxc_formatter_core::Format;
 use oxc_span::GetSpan;
 
-use crate::print::semicolon::{
-    FormatContentWithSemicolon, semicolon_terminated_expression_content_end,
-};
+use crate::formatter::TopLevelSemicolons;
+use crate::print::semicolon::{FormatContentWithSemicolon, right_edge_leaf_end};
 use crate::utils::assignment_like::AssignmentLike;
 use crate::{
     ast_nodes::{AstNode, AstNodes},
@@ -21,7 +20,7 @@ use super::FormatWrite;
 /// terminated by the head itself (the head-vs-body test is by span: a declaration can also be the body).
 /// Everywhere else the declaration terminates itself, including `export const ...`,
 /// whose `ExportDeclaration` prints no semicolon of its own (see its `FormatWrite` implementation).
-fn is_for_head_declaration(decl: &AstNode<'_, VariableDeclaration<'_>>) -> bool {
+fn is_for_head_declaration(decl: &AstNode<'_, '_, VariableDeclaration<'_>>) -> bool {
     match decl.parent() {
         AstNodes::ForStatement(stmt) => {
             stmt.init.as_ref().is_some_and(|init| init.span() == decl.span())
@@ -32,9 +31,11 @@ fn is_for_head_declaration(decl: &AstNode<'_, VariableDeclaration<'_>>) -> bool 
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, VariableDeclaration<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, VariableDeclaration<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
-        let semicolon = !is_for_head_declaration(self);
+        // An embedded program may omit it (`TopLevelSemicolons::Omitted`)
+        let semicolon = !is_for_head_declaration(self)
+            && f.context().top_level_semicolons() != TopLevelSemicolons::Omitted(self.span);
 
         if self.declare() {
             write!(f, ["declare", space()]);
@@ -43,22 +44,17 @@ impl<'a> FormatWrite<'a> for AstNode<'a, VariableDeclaration<'a>> {
         let declarations = self.declarations();
         let format_declarations = format_with(|f| {
             if semicolon {
-                let last_declarator = declarations.as_ref().last();
+                let last_declarator = declarations.last();
                 let declarations_end = last_declarator.map_or(self.span().end, |d| d.span().end);
                 let content_end = last_declarator
-                    .and_then(|declarator| declarator.init.as_ref())
-                    .map_or(declarations_end, |init| {
-                        semicolon_terminated_expression_content_end(
-                            f,
-                            init,
-                            declarations_end,
-                            self.span().end,
-                            true,
-                        )
-                    });
+                    .as_ref()
+                    .and_then(|declarator| {
+                        declarator.init().map(|init| right_edge_leaf_end(&init, f))
+                    })
+                    .unwrap_or(declarations_end);
                 write!(
                     f,
-                    FormatContentWithSemicolon::new(declarations, content_end, self.span().end)
+                    FormatContentWithSemicolon::new(&declarations, content_end, self.span().end)
                 );
             } else {
                 write!(f, declarations);
@@ -68,7 +64,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, VariableDeclaration<'a>> {
     }
 }
 
-impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, VariableDeclarator<'a>>> {
+impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'_, 'a, ArenaVec<'a, VariableDeclarator<'a>>> {
     fn fmt(&self, f: &mut JsFormatter<'_, 'a>) {
         let length = self.len();
 
@@ -119,7 +115,7 @@ impl<'a> Format<'a, JsFormatContext<'a>> for AstNode<'a, ArenaVec<'a, VariableDe
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, VariableDeclarator<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, VariableDeclarator<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         AssignmentLike::VariableDeclarator(self).fmt(f);
     }

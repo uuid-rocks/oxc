@@ -220,8 +220,8 @@ import {
   b,
   d, // About d.
 } from "x"; // Trailing a.
-// Trailing b.
 import { c } from "y";
+// Trailing b.
 "#,
     );
 }
@@ -406,7 +406,7 @@ import { /* About v. */ v } from "x";
 import type { T } from "x";
 "#,
     );
-    // A single-line block comment on the line above a specifier goes after the specifier before it.
+    // A single-line block comment on the line above a specifier goes behind the comma before it.
     assert_format(
         r#"
 import { a } from "x";
@@ -418,7 +418,7 @@ import {
 "#,
         MERGE_SPLIT,
         r#"
-import { a, b /* About c. */, c } from "x";
+import { a, b, /* About c. */ c } from "x";
 "#,
     );
 }

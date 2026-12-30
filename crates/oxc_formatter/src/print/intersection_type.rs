@@ -3,13 +3,31 @@ use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 
 use crate::{
-    ast_nodes::AstNode, format_args, formatter::prelude::*, print::FormatWrite,
-    utils::typescript::is_object_like_type, write,
+    ast_nodes::AstNode,
+    format_args,
+    formatter::{prelude::*, trivia::FormatLeadingComments},
+    print::FormatWrite,
+    utils::{
+        typecast::outer_leading_comments_len,
+        typescript::{is_object_like_type, left_edge_type_start},
+    },
+    write,
 };
 
-impl<'a> FormatWrite<'a> for AstNode<'a, TSIntersectionType<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, TSIntersectionType<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
-        let content = format_with(|f| format_intersection_types(self.types(), f));
+        // The own-line ones in the parens of the first type print before them, and do not break the group.
+        // A suppression stays for the type to see, a single type prints its own
+        if self.types.len() > 1 {
+            let start = left_edge_type_start(&self.types[0]);
+            let leading = f.context().comments().comments_before(start);
+            let outer = &leading[..outer_leading_comments_len(leading, start, f)];
+            if !outer.iter().any(|comment| f.comments().is_suppression_comment(comment)) {
+                write!(f, FormatLeadingComments::Comments(outer));
+            }
+        }
+
+        let content = format_with(|f| format_intersection_types(&self.types(), f));
         write!(f, [group(&content)]);
     }
 }
@@ -26,7 +44,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, TSIntersectionType<'a>> {
 // One member per line with leading `&`, object members treated like any other member (NO hug special case).
 // Until that lands, this follows Prettier's current output.
 fn format_intersection_types<'a>(
-    node: &AstNode<'a, ArenaVec<'a, TSType<'a>>>,
+    node: &AstNode<'_, 'a, ArenaVec<'a, TSType<'a>>>,
     f: &mut JsFormatter<'_, 'a>,
 ) {
     let operator_leads_break = f.options().operator_position.is_start();

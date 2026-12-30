@@ -13,7 +13,7 @@ use crate::{
     es2020::ES2020Options,
     es2021::ES2021Options,
     es2022::ES2022Options,
-    es2026::ES2026Options,
+    es2027::ES2027Options,
     jsx::JsxOptions,
     plugins::{PluginsOptions, StyledComponentsOptions},
     proposals::ProposalOptions,
@@ -96,6 +96,7 @@ impl TransformOptions {
             typescript: TypeScriptOptions::default(),
             decorator: DecoratorOptions {
                 legacy: true,
+                lower: None,
                 emit_decorator_metadata: true,
                 strict_null_checks: true,
             },
@@ -139,7 +140,7 @@ impl TransformOptions {
     /// may still enable available transforms, but do not guarantee fully compatible
     /// pre-ES2015 output.
     ///
-    /// `target`: `es2015` ... `es2024`, `esnext`.
+    /// `target`: `es2015` ... `es2027`, `esnext`.
     /// `environment`: `chrome`, `deno`, `edge`, `firefox`, `hermes`, `ie`, `ios`, `node`, `opera`, `rhino`, `safari`
     ///
     /// <https://esbuild.github.io/api/#target>
@@ -156,10 +157,7 @@ impl TransformOptions {
 
 impl From<ESTarget> for TransformOptions {
     fn from(target: ESTarget) -> Self {
-        use oxc_compat::ESVersion;
-        let mut engine_targets = EngineTargets::default();
-        engine_targets.insert(Engine::Es, target.version());
-        let env = EnvOptions::from(engine_targets);
+        let env = EnvOptions::from(EngineTargets::from(target));
         Self { env, ..Self::default() }
     }
 }
@@ -180,8 +178,21 @@ impl TryFrom<&BabelOptions> for TransformOptions {
             .or_else(|| options.plugins.typescript.clone())
             .unwrap_or_default();
 
+        if let Some(proposal) = &options.plugins.proposal_decorators
+            && !matches!(proposal.version.as_str(), "" | "2023-11")
+        {
+            errors.push(format!(
+                "proposal-decorators: version \"{}\" is not supported, only \"2023-11\" is",
+                proposal.version
+            ));
+        }
+
+        let legacy = options.plugins.legacy_decorator.is_some();
         let decorator = DecoratorOptions {
-            legacy: options.plugins.legacy_decorator.is_some(),
+            legacy,
+            // Babel lowers standard decorators only when its plugin is listed; `preset-env` targets
+            // never enable it. Legacy decorators have their own mode and do not use `lower`.
+            lower: (!legacy).then_some(options.plugins.proposal_decorators.is_some()),
             emit_decorator_metadata: options
                 .plugins
                 .legacy_decorator
@@ -212,9 +223,8 @@ impl TryFrom<&BabelOptions> for TransformOptions {
 
         let env = options.presets.env.unwrap_or_default();
 
-        let module = Module::try_from(&options.plugins).unwrap_or_else(|_| {
-            options.presets.env.as_ref().map(|env| env.module).unwrap_or_default()
-        });
+        let module = Module::try_from(&options.plugins)
+            .unwrap_or_else(|_| options.presets.env.as_ref().map_or_default(|env| env.module));
 
         let regexp = RegExpOptions {
             sticky_flag: env.regexp.sticky_flag || options.plugins.sticky_flag,
@@ -306,7 +316,8 @@ impl TryFrom<&BabelOptions> for TransformOptions {
             jsx,
             env: EnvOptions {
                 module,
-                es2026: ES2026Options {
+                standard_decorators: env.standard_decorators,
+                es2027: ES2027Options {
                     explicit_resource_management: options.plugins.explicit_resource_management,
                 },
                 es2022,

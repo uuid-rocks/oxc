@@ -3,7 +3,7 @@ use oxc_span::GetSpan;
 
 use super::NeedsParentheses;
 use crate::{
-    ast_nodes::{AstNode, AstNodes},
+    ast_nodes::{AstNode, AstNodeKind, AstNodes},
     formatter::JsFormatter,
 };
 
@@ -13,7 +13,7 @@ use crate::{
 /// `(| number)[]`) don't exist — the parser unwraps them. In oxc's AST, they do exist, so inner
 /// types need to "see through" them when checking `needs_parentheses` to get the correct parent
 /// context.
-fn effective_parent<'a>(parent: &'a AstNodes<'a>) -> &'a AstNodes<'a> {
+fn effective_parent<'b, 'a>(parent: &'b AstNodes<'b, 'a>) -> &'b AstNodes<'b, 'a> {
     match parent {
         AstNodes::TSUnionType(union) if union.types.len() <= 1 => effective_parent(union.parent()),
         AstNodes::TSIntersectionType(intersection) if intersection.types.len() <= 1 => {
@@ -23,17 +23,18 @@ fn effective_parent<'a>(parent: &'a AstNodes<'a>) -> &'a AstNodes<'a> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSType<'_>> {
     fn needs_parentheses(&self, f: &JsFormatter<'_, '_>) -> bool {
-        match self.as_ast_nodes() {
-            AstNodes::TSFunctionType(it) => it.needs_parentheses(f),
-            AstNodes::TSInferType(it) => it.needs_parentheses(f),
-            AstNodes::TSConstructorType(it) => it.needs_parentheses(f),
-            AstNodes::TSUnionType(it) => it.needs_parentheses(f),
-            AstNodes::TSIntersectionType(it) => it.needs_parentheses(f),
-            AstNodes::TSConditionalType(it) => it.needs_parentheses(f),
-            AstNodes::TSTypeOperator(it) => it.needs_parentheses(f),
-            AstNodes::TSTypeQuery(it) => it.needs_parentheses(f),
+        match self.as_kind() {
+            AstNodeKind::TSFunctionType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSInferType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSConstructorType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSUnionType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSIntersectionType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSConditionalType(it) => it.needs_parentheses(f),
+            AstNodeKind::TSTypeOperator(it) => it.needs_parentheses(f),
+            AstNodeKind::TSTypeQuery(it) => it.needs_parentheses(f),
+            AstNodeKind::JSDocNullableType(it) => it.needs_parentheses(f),
             _ => {
                 // TODO: incomplete
                 false
@@ -42,7 +43,7 @@ impl NeedsParentheses<'_> for AstNode<'_, TSType<'_>> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSFunctionType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSFunctionType<'_>> {
     #[inline]
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         let parent = effective_parent(self.parent());
@@ -58,11 +59,34 @@ impl NeedsParentheses<'_> for AstNode<'_, TSFunctionType<'_>> {
             return true;
         }
 
+        // A generic function type after these `<`s would print `<<`, which TypeScript reads as a left shift;
+        // only these owners' type arguments are parsed without splitting it back (`tryParseTypeArguments`).
+        // Containment, since `parent` looks through a single-member union.
+        // (DIVERGENCES.md#generic-function-type-after-lt-parens)
+        if self.type_parameters.is_some()
+            && match parent {
+                AstNodes::TSTypeAssertion(_) => true,
+                AstNodes::TSTypeParameterInstantiation(args) => {
+                    matches!(
+                        args.parent(),
+                        AstNodes::Class(_)
+                            | AstNodes::TSClassImplements(_)
+                            | AstNodes::TSInterfaceHeritage(_)
+                            | AstNodes::TSTypeQuery(_)
+                            | AstNodes::JSXOpeningElement(_)
+                    ) && args.params[0].span().contains_inclusive(self.span)
+                }
+                _ => false,
+            }
+        {
+            return true;
+        }
+
         function_like_type_needs_parentheses(self.span(), parent, Some(&self.return_type))
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSInferType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSInferType<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         let parent = effective_parent(self.parent());
         match parent {
@@ -73,7 +97,7 @@ impl NeedsParentheses<'_> for AstNode<'_, TSInferType<'_>> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSConstructorType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSConstructorType<'_>> {
     #[inline]
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         function_like_type_needs_parentheses(
@@ -84,7 +108,7 @@ impl NeedsParentheses<'_> for AstNode<'_, TSConstructorType<'_>> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSUnionType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSUnionType<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         // Single-member unions are transparent (formatted as just the member).
         // In Prettier/Babel, these don't exist in the AST.
@@ -109,7 +133,7 @@ impl NeedsParentheses<'_> for AstNode<'_, TSUnionType<'_>> {
 /// Ported from Biome's function_like_type_needs_parentheses
 fn function_like_type_needs_parentheses<'a>(
     span: Span,
-    parent: &'a AstNodes<'a>,
+    parent: &'a AstNodes<'_, 'a>,
     return_type: Option<&'a TSTypeAnnotation<'a>>,
 ) -> bool {
     match parent {
@@ -152,14 +176,16 @@ fn operator_type_or_higher_needs_parens(span: Span, parent: &AstNodes) -> bool {
         AstNodes::TSArrayType(_)
         | AstNodes::TSTypeOperator(_)
         | AstNodes::TSRestType(_)
-        | AstNodes::TSOptionalType(_) => true,
+        | AstNodes::TSOptionalType(_)
+        | AstNodes::JSDocNullableType(_)
+        | AstNodes::JSDocNonNullableType(_) => true,
         // Indexed access requires parens if this is the object type
         AstNodes::TSIndexedAccessType(indexed) => indexed.object_type.span() == span,
         _ => false,
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSIntersectionType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSIntersectionType<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         // Single-member intersections are transparent (formatted as just the member).
         if self.types.len() <= 1 {
@@ -173,7 +199,7 @@ impl NeedsParentheses<'_> for AstNode<'_, TSIntersectionType<'_>> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSConditionalType<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSConditionalType<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         let parent = effective_parent(self.parent());
         match parent {
@@ -193,13 +219,13 @@ impl NeedsParentheses<'_> for AstNode<'_, TSConditionalType<'_>> {
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSTypeOperator<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSTypeOperator<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         operator_type_or_higher_needs_parens(self.span(), effective_parent(self.parent()))
     }
 }
 
-impl NeedsParentheses<'_> for AstNode<'_, TSTypeQuery<'_>> {
+impl NeedsParentheses<'_> for AstNode<'_, '_, TSTypeQuery<'_>> {
     fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
         match effective_parent(self.parent()) {
             AstNodes::TSArrayType(_) => true,
@@ -218,6 +244,34 @@ impl NeedsParentheses<'_> for AstNode<'_, TSTypeQuery<'_>> {
                 indexed.object_type().span() == self.span()
             }
             _ => false,
+        }
+    }
+}
+
+/// A prefix `?` takes the whole type behind it (`?A[]` is `?(A[])`),
+/// and a postfix one before what can start a type (`[`, `|`, `?`, ...) is read as a conditional type's.
+/// So both need parens but at the right end of their parent.
+/// Not there: TypeScript reads `(A?` as the start of a function type (`?(A?)` does not parse).
+/// A `!` needs none, it binds tighter (`!A[]` is `(!A)[]`).
+/// (DIVERGENCES.md#jsdoc-nullable-type-parens)
+impl NeedsParentheses<'_> for AstNode<'_, '_, JSDocNullableType<'_>> {
+    fn needs_parentheses(&self, _f: &JsFormatter<'_, '_>) -> bool {
+        // Containment, since the parent is looked up through a single-member union
+        let is_in = |ty: &TSType<'_>| ty.span().contains_inclusive(self.span());
+        match effective_parent(self.parent()) {
+            AstNodes::TSUnionType(union) => !union.types.last().is_some_and(is_in),
+            AstNodes::TSIntersectionType(intersection) => {
+                !intersection.types.last().is_some_and(is_in)
+            }
+            AstNodes::TSConditionalType(conditional) => is_in(if self.postfix() {
+                &conditional.extends_type
+            } else {
+                &conditional.check_type
+            }),
+            AstNodes::TSTypeOperator(_) | AstNodes::TSRestType(_) => false,
+            // `??` is another token
+            AstNodes::JSDocNullableType(parent) => parent.postfix() || !self.postfix(),
+            parent => operator_type_or_higher_needs_parens(self.span(), parent),
         }
     }
 }

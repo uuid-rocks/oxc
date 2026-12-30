@@ -1,6 +1,7 @@
-// JHPATCH: Prettier mdx parser override that keeps multi-line MDX comments verbatim (DIVERGENCES.md#mdx-multiline-comment)
+// JHPATCH: Prettier parser overrides for MDX that keep multi-line comments verbatim (DIVERGENCES.md#mdx-multiline-comment) and sort imports (sortImports in MDX)
 /**
- * Prettier plugin that keeps multi-line MDX comments (`{/* ... *\/}`) verbatim.
+ * Prettier plugin that keeps multi-line MDX comments (`{/* ... *\/}`) verbatim,
+ * and sorts the imports of `import` / `export` blocks and JS / TS code blocks with `sortImports`.
  *
  * Prettier's `mdx` parser recognizes `{/* ... *\/}` only within one line.
  * A multi-line one is parsed as a paragraph, where `*...*` becomes emphasis and is printed as `_..._`,
@@ -8,7 +9,10 @@
  * See `DIVERGENCES.md#mdx-multiline-comment`.
  */
 
+import { parsers as babelParsers } from "prettier/plugins/babel";
 import { parsers as markdownParsers } from "prettier/plugins/markdown";
+import { parsers as typescriptParsers } from "prettier/plugins/typescript";
+import { sortMdxImports } from "../bindings";
 import type { Parser } from "prettier";
 
 type Point = { line: number; column: number; offset: number };
@@ -43,7 +47,31 @@ export const parsers: Record<string, Parser> = {
       return ast;
     },
   },
+  babel: withSortedImports(babelParsers.babel),
+  typescript: withSortedImports(typescriptParsers.typescript),
 };
+
+/**
+ * Prettier formats MDX `import` / `export` blocks and JS code blocks with `babel`, TS ones with `typescript`.
+ */
+function withSortedImports(parser: Parser): Parser {
+  return {
+    ...parser,
+    preprocess: async (text, options) => {
+      const source = (await parser.preprocess?.(text, options)) ?? text;
+      const { _oxfmtSortImportsConfigJson: configJson, __onHtmlBindingRoot } =
+        options as unknown as Record<string, unknown>;
+      if (typeof configJson !== "string") return source;
+
+      // Prettier passes `__onHtmlBindingRoot` for `import` / `export` blocks only,
+      // and `dummy.ts(x)` as the `filepath` of TS code blocks.
+      const isEsm = typeof __onHtmlBindingRoot === "function";
+      const isTsx = isEsm || options.filepath.endsWith(".tsx");
+      const sourceExt = isTsx ? "tsx" : options.parser === "typescript" ? "ts" : "jsx";
+      return sortMdxImports(source, sourceExt, isEsm, configJson) ?? source;
+    },
+  };
+}
 
 /**
  * Replaces each run of sibling block nodes covering a multi-line comment with one `html` node

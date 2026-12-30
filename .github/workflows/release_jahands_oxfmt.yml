@@ -253,7 +253,7 @@ jobs:
 
           # npm publish can finish before package metadata and tarballs are available.
           if [ "$DRY_RUN" = "false" ]; then
-            node .github/scripts/wait-for-npm-packages.mjs "${npm_dir}"/*
+            node .github/scripts/wait-for-npm-packages.mts "${npm_dir}"/*
           fi
 
           publish "${package_path}"

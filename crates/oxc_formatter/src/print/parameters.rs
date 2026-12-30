@@ -8,14 +8,19 @@ use crate::{
     formatter::{
         JsFormatter,
         prelude::*,
-        trivia::{FormatLeadingComments, FormatTrailingComments, format_trailing_comments},
+        trivia::{FormatTrailingComments, format_trailing_comments},
     },
     options::{FormatTrailingCommas, TrailingSeparator},
-    utils::call_expression::{is_angular_test_wrapper, is_test_call_expression},
+    utils::{
+        call_expression::{is_angular_test_wrapper, is_test_call_expression},
+        format_node_without_trailing_comments::FormatNodeWithoutTrailingComments,
+        statement_body::write_comments_between_blocks,
+        typecast::breaks_line,
+    },
     write,
 };
 
-use super::FormatWrite;
+use super::{FormatWrite, write_with_default_value};
 
 /// NOTE: In the AST, `this_param` is a sibling field of `FormalParameters`,
 /// but the `FormalParameters` span covers the whole parens INCLUDING `this`.
@@ -23,7 +28,9 @@ use super::FormatWrite;
 /// Span windows assuming source-ordered, non-overlapping fields are inverted here:
 /// the generated `following_span_start` for `this_param` (= params span start) points before it,
 /// so the generated trailing-comment pass never captures anything (see [`Parameter::This`]).
-pub fn get_this_param<'a>(parent: &AstNodes<'a>) -> Option<&'a AstNode<'a, TSThisParameter<'a>>> {
+pub fn get_this_param<'b, 'a>(
+    parent: &'b AstNodes<'b, 'a>,
+) -> Option<AstNode<'b, 'a, TSThisParameter<'a>>> {
     match parent {
         AstNodes::Function(func) => func.this_param(),
         AstNodes::TSFunctionType(func) => func.this_param(),
@@ -33,15 +40,34 @@ pub fn get_this_param<'a>(parent: &AstNodes<'a>) -> Option<&'a AstNode<'a, TSThi
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, FormalParameters<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, FormalParameters<'a>> {
+    fn is_suppressed(&self, f: &JsFormatter<'_, 'a>) -> bool {
+        // A comment behind the `)` is for the return type or the body
+        f.comments().is_suppressed(self.span.start)
+    }
+
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
-        // `function foo /**/ () {}`
-        //               ^^^ keep comments printed before parameters
+        // They stay before the `(`, as a call's (DIVERGENCES.md#callee-arguments-gap-comment)
         let comments = f.context().comments().comments_before(self.span.start);
+        if comments.iter().any(breaks_line)
+            // Without type parameters they lead the arrow
+            && !matches!(self.parent(), AstNodes::ArrowFunctionExpression(arrow) if arrow.type_parameters.is_none())
+        {
+            write_comments_between_blocks(comments, f);
+            // A group of its own: the breaks around the comments do not break the parameters
+            write!(f, group(&format_with(|f| self.write_list(f))));
+            return;
+        }
+        // `function foo /**/ () {}`
         if !comments.is_empty() {
             write!(f, [space(), FormatTrailingComments::Comments(comments)]);
         }
+        self.write_list(f);
+    }
+}
 
+impl<'a> AstNode<'_, 'a, FormalParameters<'a>> {
+    fn write_list(&self, f: &mut JsFormatter<'_, 'a>) {
         let parentheses_not_needed = if let AstNodes::ArrowFunctionExpression(arrow) = self.parent()
         {
             can_avoid_parentheses(arrow, f)
@@ -104,7 +130,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, FormalParameters<'a>> {
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, FormalParameter<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, FormalParameter<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         let content = format_with(|f| {
             let left = format_with(|f| {
@@ -117,29 +143,23 @@ impl<'a> FormatWrite<'a> for AstNode<'a, FormalParameter<'a>> {
                 if self.readonly {
                     write!(f, ["readonly", space()]);
                 }
-                write!(f, self.pattern());
+                if self.initializer.is_some() && self.type_annotation.is_none() {
+                    // Printed behind it (`write_with_default_value`)
+                    write!(f, FormatNodeWithoutTrailingComments(&self.pattern()));
+                } else {
+                    write!(f, self.pattern());
+                }
                 if self.optional {
                     write!(f, "?");
                 }
 
                 if let Some(type_ann) = self.type_annotation() {
-                    if f.comments().has_comment_before(type_ann.span().start) {
-                        write!(f, space());
-                    }
                     write!(f, type_ann);
                 }
-            })
-            .memoized();
+            });
 
             if let Some(initializer) = self.initializer() {
-                // Format `left` early before writing leading comments, so that comments
-                // inside `left` are not treated as leading comments of `= right`
-                left.inspect(f);
-
-                let leading_comments =
-                    f.context().comments().own_line_comments_before(initializer.span().start);
-                write!(f, [FormatLeadingComments::Comments(leading_comments)]);
-                write!(f, [group(&left), space(), "=", space(), initializer]);
+                write_with_default_value(&left, initializer, f);
             } else {
                 write!(f, [left]);
             }
@@ -166,7 +186,7 @@ impl<'a> FormatWrite<'a> for AstNode<'a, FormalParameter<'a>> {
     }
 }
 
-impl<'a> FormatWrite<'a> for AstNode<'a, TSThisParameter<'a>> {
+impl<'a> FormatWrite<'a> for AstNode<'_, 'a, TSThisParameter<'a>> {
     fn write(&self, f: &mut JsFormatter<'_, 'a>) {
         write!(f, ["this", self.type_annotation()]);
     }
@@ -174,11 +194,11 @@ impl<'a> FormatWrite<'a> for AstNode<'a, TSThisParameter<'a>> {
 
 enum Parameter<'a, 'b> {
     This {
-        param: &'b AstNode<'a, TSThisParameter<'a>>,
-        list: &'b AstNode<'a, FormalParameters<'a>>,
+        param: AstNode<'b, 'a, TSThisParameter<'a>>,
+        list: &'b AstNode<'b, 'a, FormalParameters<'a>>,
     },
-    Formal(&'b AstNode<'a, FormalParameter<'a>>),
-    Rest(&'b AstNode<'a, FormalParameterRest<'a>>),
+    Formal(AstNode<'b, 'a, FormalParameter<'a>>),
+    Rest(AstNode<'b, 'a, FormalParameterRest<'a>>),
 }
 
 impl GetSpan for Parameter<'_, '_> {
@@ -215,8 +235,8 @@ impl<'a> Format<'a, JsFormatContext<'a>> for Parameter<'a, '_> {
 
 struct FormalParametersIter<'a, 'b> {
     this: Option<Parameter<'a, 'b>>,
-    params: AstNodeIterator<'a, FormalParameter<'a>>,
-    rest: Option<&'b AstNode<'a, FormalParameterRest<'a>>>,
+    params: AstNodeIterator<'b, 'a, FormalParameter<'a>>,
+    rest: Option<AstNode<'b, 'a, FormalParameterRest<'a>>>,
 }
 
 impl<'a, 'b> From<&'b ParameterList<'a, 'b>> for FormalParametersIter<'a, 'b> {
@@ -243,8 +263,8 @@ impl<'a, 'b> Iterator for FormalParametersIter<'a, 'b> {
 }
 
 pub struct ParameterList<'a, 'b> {
-    list: &'b AstNode<'a, FormalParameters<'a>>,
-    this: Option<&'b AstNode<'a, TSThisParameter<'a>>>,
+    list: &'b AstNode<'b, 'a, FormalParameters<'a>>,
+    this: Option<AstNode<'b, 'a, TSThisParameter<'a>>>,
     layout: Option<ParameterLayout>,
     trailing_separator_override: Option<TrailingSeparator>,
 }
@@ -284,16 +304,15 @@ pub enum ParameterLayout {
 
 impl<'a, 'b> ParameterList<'a, 'b> {
     pub fn with_layout(
-        list: &'b AstNode<'a, FormalParameters<'a>>,
-        this: Option<&'b AstNode<'a, TSThisParameter<'a>>>,
+        list: &'b AstNode<'b, 'a, FormalParameters<'a>>,
+        this: Option<AstNode<'b, 'a, TSThisParameter<'a>>>,
         layout: ParameterLayout,
     ) -> Self {
         Self { list, this, layout: Some(layout), trailing_separator_override: None }
     }
 
-    /// Suppresses trailing commas regardless of the `trailingComma` option.
-    /// This is used for fragment formatting like `v-for="(item, index) in items"`.
-    ///                                                    ^^^^^^^^^^^
+    /// Suppresses trailing commas regardless of the `trailingComma` option,
+    /// for embedded params ([`crate::JsRoot::FunctionParams`]), whose host puts its own delimiters around them.
     #[must_use]
     pub fn with_omit_trailing_separator(mut self) -> Self {
         self.trailing_separator_override = Some(TrailingSeparator::Omit);
@@ -364,8 +383,8 @@ pub fn can_avoid_parentheses(arrow: &ArrowFunctionExpression<'_>, f: &JsFormatte
 /// (`FormalParameters` before printing, `FormalParameter` after its leading comments, the type literal while printing),
 /// so every comment check here must be position-based to give all of them the same answer.
 pub fn should_hug_function_parameters<'a>(
-    parameters: &AstNode<'a, FormalParameters<'a>>,
-    this_param: Option<&AstNode<'a, TSThisParameter<'a>>>,
+    parameters: &AstNode<'_, 'a, FormalParameters<'a>>,
+    this_param: Option<AstNode<'_, 'a, TSThisParameter<'a>>>,
     parentheses_not_needed: bool,
     f: &JsFormatter<'_, 'a>,
 ) -> bool {
